@@ -304,13 +304,36 @@ One thing to do differently: point the agent at the application's own folder. Gi
 repository, it also read a fake server kept under `scripts/` for tests, and reported that
 server's unprotected route as if it belonged to the application.
 
+## A fourth running application: one with no sign-in at all
+
+Verdict's web interface is a FastAPI backend meant to run on the user's own machine. It has
+ten routes and no sign-in anywhere, by design. The agent was pointed at it, first without
+permission to send requests that change data, then with it.
+
+- **Without writes:** six findings, one per route that changes data, all "shows no access
+  check", all listed as not run. Nothing was claimed.
+- **With writes:** two confirmed (starting an evaluation run and starting a comparison both
+  answered 200 to a caller who had not signed in). Three were left untested because the
+  server answered 404, and one because it answered 422. None was cleared.
+
+Every statement was true, and the report was still the wrong shape. It listed two faults
+"wrong now" for an application whose owner never intended sign-in, and it could not know
+that. The audit now adds one item under "Unclear" when no route in an application shows any
+access check: a person has to say whether the application is meant to be open. If it is,
+the per-route findings are expected, and what matters is that it cannot be reached from
+another machine. The per-route findings stay, because each one can still be tested.
+
+What it showed about Verdict itself: anyone who can reach that port can start runs that spend
+the owner's model credits. That is fine while it listens only on the local machine, which is
+the default, and worth a line in Verdict's documentation.
+
 ## What these trials do not show
 
 - **Three applications, all small and well kept.** Larger and messier code will expose more.
 - **The planted faults were chosen by the person who wrote the audit.** They are the kinds
   of fault it was built to find. An outsider's list would score lower.
-- **Three applications have been run, all small and well kept, one of them our own.** One
-  Flask application with cookie sign-in, and two FastAPI applications with tokens and roles. Neither has CSRF
+- **Four applications have been run, all small and well kept, two of them our own.** One
+  Flask application with cookie sign-in, two FastAPI applications with tokens and roles, and one with no sign-in. Neither has CSRF
   protection, multi-step sign-in or more than two roles. The browser check has not been used
   on a real application.
 - **No requirements document.** None of these projects has one, so the requirements checks

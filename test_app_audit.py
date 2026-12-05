@@ -183,3 +183,35 @@ def test_many_uncalled_routes_become_one_finding_and_operational_routes_none(tmp
     (tmp_path / "ui.js").write_text("fetch('/r0');\n")
     unclear = _titles(app_audit.audit(app_audit.build_model(str(tmp_path))), "unclear")
     assert unclear == ["6 backend routes are not called by any frontend request this audit could read"]
+
+
+OPEN_TITLE = "No route in this application shows an access check"
+
+
+def _fastapi_app(tmp_path, guarded=False, routes=("post('/runs')", "patch('/runs/{run_id}')", "get('/runs')")):
+    lines = ["from fastapi import FastAPI, Depends", "app = FastAPI()", ""]
+    for index, route in enumerate(routes):
+        guard = ", dependencies=[Depends(current_user)]" if guarded and index == 0 else ""
+        lines += [f"@app.{route[:-1]}{guard})", f"def handler_{index}():", "    return {}", ""]
+    (tmp_path / "main.py").write_text("\n".join(lines))
+    return app_audit.audit(app_audit.build_model(str(tmp_path)))
+
+
+def test_an_application_with_no_sign_in_anywhere_is_one_question_for_a_person(tmp_path):
+    report = _fastapi_app(tmp_path)
+    unclear = [f for f in report.findings if f.group == "unclear" and f.title == OPEN_TITLE]
+    assert len(unclear) == 1
+    assert "meant to run without it" in unclear[0].detail and "2 finding(s)" in unclear[0].detail
+    # The per-route findings stay: each one can still be tested against the running system.
+    assert len([t for t in _titles(report, "likely") if t.endswith("shows no access check")]) == 2
+
+
+def test_one_guarded_route_means_the_others_are_gaps_not_a_design_choice(tmp_path):
+    report = _fastapi_app(tmp_path, guarded=True)
+    assert OPEN_TITLE not in _titles(report, "unclear")
+    assert len([t for t in _titles(report, "likely") if t.endswith("shows no access check")]) == 1
+
+
+def test_a_single_open_route_does_not_raise_the_question(tmp_path):
+    report = _fastapi_app(tmp_path, routes=("post('/feedback')", "get('/items')"))
+    assert OPEN_TITLE not in _titles(report, "unclear")

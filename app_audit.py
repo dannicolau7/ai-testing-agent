@@ -1099,6 +1099,16 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
                     "It may be applied somewhere this audit cannot see, such as a global middleware.",
                     _where(route), check="refuses_anonymous", method=route.method, path=route.path)
 
+    # No route anywhere shows an access check: one decision for a person, not a list of faults.
+    changing = [r for r in model.routes if r.method in MUTATING]
+    if len(changing) >= 2 and len(public) < len(changing) and not any(r.auth_evidence for r in model.routes):
+        add("unclear", "No route in this application shows an access check",
+            f"None of the {len(model.routes)} routes has a dependency, decorator or middleware that looks like "
+            "sign-in. Either the application is meant to run without it, for example a tool used on one "
+            "machine, or access control is missing everywhere. A person has to say which. If it is meant to be "
+            f"open, the {len(changing) - len(public)} finding(s) about routes that change data are expected, "
+            "and the thing to check is that it cannot be reached from another machine.", "")
+
     # Backend routes the frontend never uses.
     if model.routes and model.calls:
         uncalled = [r for r in model.routes if not _match(r.key, call_keys)

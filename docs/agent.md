@@ -199,14 +199,17 @@ source code. `--no-model` turns it off even if one is configured. Confirm the pr
 ## What it has been tried on
 
 - Small applications with planted faults, in this project's tests.
-- **Two real running applications**: the Flask project's tutorial application (cookie sign-in)
-  and the FastAPI full-stack template (tokens, an admin role, PostgreSQL). The first run on
-  each was wrong: five false alarms out of five on one, and a real hole reported as cleared on
-  the other. `docs/real-code-trial.md` says what was wrong and what changed.
+- **Four real running applications**: the Flask project's tutorial application (cookie
+  sign-in), the FastAPI full-stack template (tokens, an admin role, PostgreSQL), and two of
+  our own: Agent Escrow (keys and roles) and Verdict's web interface (no sign-in at all).
+  The first run on each of the first two was wrong: five false alarms out of five on one, and
+  a real hole reported as cleared on the other. The fourth showed that an application with no
+  sign-in by design was reported as a list of faults; it is now also one question for a
+  person. `docs/real-code-trial.md` says what was wrong and what changed.
   `trials/live_flask.py` repeats the first trial on every change.
 
-That is all. Two small applications are not evidence about yours. Its browser and journey steps
-have run only on the demo site.
+That is all. Four small applications, two of them ours, are not evidence about yours. Its
+browser and journey steps have run only on the demo site.
 
 ## What it cannot do yet
 

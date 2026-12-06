@@ -1489,12 +1489,21 @@ def cmd_ticket(args):
         print(f"Opening {args.url} in a browser to list its pages, fields and buttons. Nothing is typed or clicked.",
               flush=True)
         try:
+            left = {}
             pages = journey_drafts.survey(args.url, extra_paths=(args.page or []) + ticket_intake.pages_named(intake),
-                                          max_pages=args.max_pages, headers=headers)
+                                          max_pages=args.max_pages, headers=headers, report=left)
         except browser_audit.BrowserUnavailable as exc:
             print(f"❌ {exc}")
             sys.exit(2)
         print(f"  {len(pages)} page(s) opened, {len([p for p in pages if p.buttons])} with something to press.")
+        if left.get("not_opened"):
+            print(f"  {left['not_opened']} more page(s) were not opened: the limit is {args.max_pages}. "
+                  "Raise it with --max-pages, or name a page with --page.")
+        if left.get("links_skipped"):
+            print(f"  {left['links_skipped']} link(s) that look like signing out or deleting, or carry a token, were not followed.")
+        if not pages:
+            print(f"❌ {args.url} could not be opened: it did not answer, or did not answer with a page.")
+            sys.exit(2)
         model = app_audit.build_model(args.app) if args.app else None
         try:
             drafts = ticket_intake.draft(intake, pages, model, backend,

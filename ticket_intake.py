@@ -65,12 +65,18 @@ _SECRET_PATTERNS = (
     # Bearer / Basic / Token credentials anywhere.
     # The value has to hold a digit or mixed case: "Bearer authentication" and "Basic subscription" are prose.
     re.compile(r"\b((?i:bearer|basic))(\s+)(?=[A-Za-z0-9._~+/=-]{0,400}?(?:[0-9]|[a-z][A-Z]))[A-Za-z0-9._~+/=-]{8,}"),
-    # name = value, where the name says it is a secret. The name may be the end of a longer one (DB_PASSWORD).
-    re.compile(r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,60}?(?:pass(?:word|phrase|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|"
-               r"private[_-]?key|client[_-]?secret|credentials?|session[_-]?id|otp)[\"']?)(\s*[:=]\s*)"
-               r"(\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;&\"']{4,})"),
+    # name = value, where the name says it is a secret. The name may be the end of a longer one
+    # (DB_PASSWORD). Also `--password Winter2026x`: a name, a space, and a word with a digit in it.
+    re.compile(r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,60}?(?:pass(?:word|phrase|wd)?|pwd|secret|token|"
+               r"(?:api|access|private|secret|encryption|signing)[_ -]?key|client[_-]?secret|credentials?|"
+               r"sess(?:ion)?[_ -]?id|otp)(?:_key)?\\?[\"']?)(\s*[:=]\s*|\s+(?=\S{0,200}\d))"
+               r"(\\?\"(?:\\.|[^\"\\\r\n])+\"|'[^'\r\n]+'|[^\s\"']\S{3,})"),
+    # curl -u user:password
+    re.compile(r"(?i)((?:\s-u|--user)\s+[^\s:]{1,200}:)()\S+"),
+    # A Slack webhook: the path is the secret.
+    re.compile(r"(?i)(hooks\.slack\.com/services/)()\S+"),
     # A user and password inside an address: scheme://user:password@host
-    re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,200}:)()[^\s/@]{1,200}(?=@)"),
+    re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,20}://[^\s/:@]{0,200}:)()[^\s@]{1,200}(?=@)"),
     # Shapes of well-known keys, and JSON web tokens.
     re.compile(r"\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_-]{16,}\b"),
@@ -95,6 +101,11 @@ def redact(text: str) -> Tuple[str, int]:
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(keep_name, text)
     return text, count
+
+
+# Characters that move a terminal's cursor, hide text or reverse its direction. A ticket has no
+# use for them, and they would reach the screen and the files of the person reading the result.
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 # ── Reading the ticket ────────────────────────────────────────────────────────
@@ -147,6 +158,7 @@ class Intake:
     left_out: int = 0                     # statements beyond MAX_STATEMENTS
     discarded: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    id_is_fallback: bool = False          # the ticket names no id of its own and none was given
 
     @property
     def requirements(self) -> List[Requirement]:
@@ -245,17 +257,30 @@ def split(text: str) -> Tuple[List[Statement], int, str, bool]:
     return statements, left_out, title, feature_heading
 
 
+FALLBACK_ID = "TKT-1"        # an id the requirements reader accepts: 2 to 5 capital letters
+_OWN_ID = re.compile(r"^\s*(?:h[1-6]\.\s+|[#>*_\s]+)?[\[(]?(?:(?:ticket|issue|key|id|bug|story|task)\s*[:#]?\s*)?"
+                     + ID_PATTERN.pattern, re.IGNORECASE)
+
+
+def find_id(text: str) -> str:
+    """The id the ticket gives itself: one that leads one of its first lines. "" when it has none.
+
+    An id mentioned inside a sentence ("found while testing BUG-142") is another ticket's.
+    """
+    for line in text.splitlines()[:5]:
+        match = _OWN_ID.match(line)
+        if match and match.group(1).isupper():
+            return match.group(1).split(".")[0]
+    return ""
+
+
 def ticket_id(text: str, given: str = "") -> str:
-    """The id requirement lines are numbered under: the one given, else the first in the ticket."""
+    """The id requirement lines are numbered under: the one given, else the ticket's own, else TKT-1."""
     if given:
         if not ID_PATTERN.fullmatch(given.strip()) or "." in given:
             raise IntakeError(f"--id must look like BUG-142 or FEAT-7 (2 to 5 capital letters, a dash, a number): {given[:40]}")
         return given.strip()
-    for line in text.splitlines()[:5]:
-        match = ID_PATTERN.search(line)
-        if match:
-            return match.group(1).split(".")[0]
-    return "TKT-1"       # an id the requirements reader accepts: 2 to 5 capital letters
+    return find_id(text) or FALLBACK_ID
 
 
 # ── Asking the model ──────────────────────────────────────────────────────────
@@ -310,12 +335,14 @@ def read(text: str, backend=None, given_id: str = "", kind: str = "") -> Intake:
     """Read a ticket. `backend` may be None: then only the ticket's own headings are used."""
     if kind and kind not in ("bug", "feature"):
         raise IntakeError("--kind is bug or feature")
+    text = _CONTROL.sub("", text)
     clean, redacted = redact(text[:MAX_TICKET_CHARS])
     statements, left_out, title, feature_heading = split(clean)
     if not statements:
         raise IntakeError("The ticket is empty: there is no sentence in it.")
     intake = Intake(ticket_id(clean, given_id), title=title, statements=statements, redacted=redacted,
                     left_out=left_out)
+    intake.id_is_fallback = not given_id and not find_id(clean)
     if len(text) > MAX_TICKET_CHARS:
         intake.notes.append(f"The ticket is very long: only its first {MAX_TICKET_CHARS} characters were read.")
     if left_out:
@@ -403,7 +430,13 @@ def pages_named(intake: Intake) -> List[str]:
 
     def add(path: str):
         path = path.rstrip("/") or "/"
-        if path not in out and not path.lower().startswith("/api/") and path != "/":
+        # Only a plain path on the application's own site. Nothing that names another address, climbs
+        # out of the folder, or looks like signing out or deleting: the ticket is not trusted, and the
+        # survey opens what is listed here while signed in. A person can still pass such a page with --page.
+        plain = re.fullmatch(r"(?:/[A-Za-z0-9][A-Za-z0-9_\-]*)+", path)
+        if not plain or journey_drafts._LINK_ACTS.search(path):
+            return
+        if path not in out and not path.lower().startswith("/api/"):
             out.append(path)
 
     for statement in intake.statements:
@@ -557,19 +590,26 @@ def summary(intake: Intake, drafts: Optional[List[journey_drafts.Draft]], files:
 
 # ── Running the confirmed journeys ────────────────────────────────────────────
 
-_STEP_KIND = re.compile(r"^step \d+ \((\w+)\)")
+_STEP_KIND = re.compile(r"^step (\d+) \((\w+)\)")
 
 
 def at_a_check(result) -> bool:
     """Whether a failed journey failed where it checks something, not where it was still acting.
 
     A journey that cannot find its button proves nothing about the ticket: the journey may be
-    wrong. One that carried out its steps and then did not see what the ticket expects does.
+    wrong. Neither does a backend that could not be asked, or a `see` that failed before the
+    journey had filled in or pressed what it was going to. One that carried out its steps and
+    then did not find what the ticket expects does.
     """
-    if result.failed_at in ("page_call", "backend"):
+    if result.failed_at == "page_call":
         return True
+    if result.failed_at == "backend":
+        return "disagree" in (result.detail or "")           # it answered, and with the wrong content
     match = _STEP_KIND.match(result.detail or "")
-    return bool(match and match.group(1) in ("see", "not_see"))
+    if not match or match.group(2) not in ("see", "not_see"):
+        return False
+    later = [kind for kind, _ in result.journey.steps[int(match.group(1)):]]
+    return "fill" not in later and "click" not in later
 
 
 def ticket_of(text: str) -> dict:
@@ -578,7 +618,7 @@ def ticket_of(text: str) -> dict:
 
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         data = None
     entry = data.get("ticket") if isinstance(data, dict) else None
     entry = entry if isinstance(entry, dict) else {}
@@ -596,7 +636,8 @@ def verdict(ticket: dict, results: list, problems: List[str], base_url: str) -> 
     passed = [r for r in results if r.outcome == "passed"]
     if not results:
         head = f"**{name}: nothing was run.**"
-        rest = "No journey in the file is confirmed."
+        rest = ("No journey in the file could be run. The reasons are listed below." if problems
+                else "The file has no journeys.")
     elif checked:
         head = f"**{name}: {'reproduced' if bug else 'not met yet'}.**"
         rest = (f"{len(checked)} of {len(results)} journey(s) carried out the steps and the application did not do "

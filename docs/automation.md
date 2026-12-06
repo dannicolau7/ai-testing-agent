@@ -116,7 +116,9 @@ What happens:
    (`POST /api/notes/archive`) is checked against the code as well.
 4. **With `--url` and a model, a journey is drafted for each requirement**, as in "Drafting
    journeys" above, with three things taken from the ticket:
-   - pages the ticket names (`/notes`) are opened even if no link leads to them;
+   - pages the ticket names (`/notes`) are opened even if no link leads to them. Only plain paths
+     on the site and under the address given are opened, and none that looks like signing out
+     or deleting; pass such a page yourself with `--page` if it is wanted;
    - where the ticket quotes a text (`"Renamed"`), the model may pick it, by number, as what
      the page should show, and it replaces the `see` step;
    - where the ticket talks about reloading, the page is opened again and must still show
@@ -135,7 +137,7 @@ python cli.py ticket-verify tickets/BUG-142-journeys.yaml --url http://localhost
 | It says | When | Exit code |
 |---|---|---|
 | **reproduced** (bug) / **not met yet** (feature) | A journey carried out its steps and a check failed: the page did not show the text, the request was not sent, or the backend disagrees | 1 |
-| **not settled** | A journey stopped before a check (a field or button it names is not there), or part of the file is not confirmed. The journey may be wrong, or that may be the defect: it says where each stopped | 1 |
+| **not settled** | A journey stopped before a check (a field or button it names is not there, or the backend could not be asked), or part of the file is not confirmed. The journey may be wrong, or that may be the defect: it says where each stopped | 1 |
 | **not reproduced** (bug) / **met** (feature) | Every journey ran and passed | 0 |
 | **nothing was run** | No journey is confirmed | 1 |
 
@@ -154,7 +156,10 @@ Limits:
   A ticket in another language, or with other headings, needs a model to pick the statements.
 - Removing secrets can blank part of an ordinary sentence (`token: expired` becomes
   `token: [removed]`). The summary says how many were removed; put the words back by hand.
-- A ticket with no id in its first lines is numbered `TKT-1`; pass `--id` to name it.
+- A ticket's id is one that leads one of its first five lines. Without one it is numbered
+  `TKT-1`, `TKT-2`, … in the output folder; pass `--id` to name it.
+- `ticket` does not replace a requirements file that was edited, or that came from another
+  ticket with the same id, without `--force`.
 - The same limits as drafted journeys apply: one page and one button per journey, and it has
   been tried with scripted answers and the demo site only, not with a real model.
 

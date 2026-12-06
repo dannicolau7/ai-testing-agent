@@ -1462,6 +1462,12 @@ def cmd_ticket(args):
         sys.exit(2)
     headers = _headers_from(args)
     out = Path(args.output)
+    if out.exists() and not out.is_dir():
+        print(f"❌ --output is a folder to write the files into, and {out} is a file.")
+        sys.exit(2)
+    if args.url and not args.url.startswith(("http://", "https://")):
+        print(f"❌ --url must start with http:// or https://, got: {args.url[:60]}")
+        sys.exit(2)
     backend = None if args.no_model else model_backend.resolve(args.api_key)
     if backend is not None:
         print(f"Using {backend.describe()}. It is sent the ticket's text, with likely secrets removed. "
@@ -1475,6 +1481,22 @@ def cmd_ticket(args):
         print(f"❌ {exc}")
         sys.exit(2)
 
+    if intake.id_is_fallback:
+        # The ticket names no id. Take the first TKT number this folder does not use for another ticket.
+        for number in range(1, 1000):
+            intake.id = f"TKT-{number}"
+            existing = out / f"{intake.id}-requirements.md"
+            if not existing.exists() or existing.read_text(encoding='utf-8', errors='replace') == \
+                    ticket_intake.requirements_file(intake):
+                break
+    existing = out / f"{intake.id}-requirements.md"
+    if existing.exists() and not args.force and \
+            existing.read_text(encoding='utf-8', errors='replace') != ticket_intake.requirements_file(intake):
+        print(f"❌ {existing} already exists and says something else: it was edited by hand, or it belongs to\n"
+              f"   another ticket numbered {intake.id}. Nothing was written. Give this ticket its own id with --id,\n"
+              "   write into another folder with -o, or pass --force to replace the files.\n"
+              "   To draft journeys from an edited requirements file, use `draft-journeys -r`.")
+        sys.exit(2)
     files = {"requirements": str(out / f"{intake.id}-requirements.md"), "summary": str(out / f"{intake.id}-intake.md")}
     journeys_path = out / f"{intake.id}-journeys.yaml"
     drafts, why_no_drafts = None, ""
@@ -1515,15 +1537,19 @@ def cmd_ticket(args):
             why_no_drafts = "None could be drafted: " + "; ".join(f"{d.id}: {d.why_not}" for d in drafts)
             drafts = None
 
-    out.mkdir(parents=True, exist_ok=True)
-    Path(files["requirements"]).write_text(ticket_intake.requirements_file(intake), encoding='utf-8')
-    if drafts is not None:
-        journeys_path.write_text(ticket_intake.journeys_file(intake, drafts, backend.describe(), args.url), encoding='utf-8')
-        files["journeys"] = str(journeys_path)
-    elif journeys_path.exists():
+    if drafts is not None or journeys_path.exists():
         files["journeys"] = str(journeys_path)
     report = ticket_intake.summary(intake, drafts, files, why_no_drafts)
-    Path(files["summary"]).write_text(report, encoding='utf-8')
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        Path(files["requirements"]).write_text(ticket_intake.requirements_file(intake), encoding='utf-8')
+        if drafts is not None:
+            journeys_path.write_text(ticket_intake.journeys_file(intake, drafts, backend.describe(), args.url),
+                                     encoding='utf-8')
+        Path(files["summary"]).write_text(report, encoding='utf-8')
+    except OSError as exc:
+        print(f"❌ Cannot write into {out}: {exc}")
+        sys.exit(2)
     print()
     print(report)
     print(f"Written: {', '.join(sorted(v for k, v in files.items() if k != 'journeys' or drafts is not None))}")
@@ -1536,9 +1562,15 @@ def cmd_ticket_verify(args):
     import ticket_intake
 
     try:
-        text = Path(args.file).read_text(encoding='utf-8')
+        text = Path(args.file).read_bytes().decode('utf-8', errors='replace')
     except OSError as exc:
         print(f"❌ Cannot read journeys file: {exc}")
+        sys.exit(2)
+    if not args.url.startswith(("http://", "https://")):
+        print(f"❌ --url must start with http:// or https://, got: {args.url[:60]}")
+        sys.exit(2)
+    if args.output and (Path(args.output).is_dir() or not Path(args.output).resolve().parent.is_dir()):
+        print(f"❌ --output is the file to write the report to, and {args.output} cannot be written.")
         sys.exit(2)
     loaded, problems = journeys.load(text)
     headers = _headers_from(args)
@@ -1551,9 +1583,13 @@ def cmd_ticket_verify(args):
             sys.exit(2)
     markdown, code = ticket_intake.verdict(ticket_intake.ticket_of(text), results, problems, args.url)
     if args.output:
-        Path(args.output).write_text(markdown, encoding='utf-8')
         print(markdown.split("\n\n")[2])
-        print(f"Report → {args.output}")
+        try:
+            Path(args.output).write_text(markdown, encoding='utf-8')
+            print(f"Report → {args.output}")
+        except OSError as exc:
+            print(f"❌ The report could not be written: {exc}")
+            print(markdown)
     else:
         print(markdown)
     sys.exit(code)

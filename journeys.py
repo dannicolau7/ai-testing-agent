@@ -75,7 +75,7 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
     problems: List[str] = []
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:
         return [], [f"not valid YAML: {str(exc)[:120]}"]
     entries = data.get("journeys") if isinstance(data, dict) else None
     if not isinstance(entries, list):

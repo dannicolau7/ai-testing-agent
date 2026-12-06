@@ -211,10 +211,17 @@ def survey(start: str, extra_paths: Optional[List[str]] = None, max_pages: int =
     parsed = urlparse(start)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     base = parsed.path.rstrip("/")            # journeys are run against `start`, so paths are relative to it
-    queue = [start] + [urljoin(origin + base + "/", str(p).lstrip("/")) for p in (extra_paths or [])]
+    queue = [start]
+    skipped = 0
+    for extra in extra_paths or []:
+        # urljoin resolves "..", and turns "http://other/x" into that address: check where it lands.
+        target = urldefrag(urljoin(origin + base + "/", str(extra).lstrip("/")))[0]
+        if target == origin + base or target.startswith(origin + base + "/"):
+            queue.append(target)
+        else:
+            skipped += 1
     visited: set = set()
     listed: set = set()
-    skipped = 0
     pages: List[PageSurvey] = []
     with sync_playwright() as p:
         try:

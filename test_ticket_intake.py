@@ -283,6 +283,22 @@ def test_ordinary_text_is_not_taken_for_a_secret():
     assert "dXNlcjpwYXNzMTIz" not in ti.redact("sent Basic dXNlcjpwYXNzMTIz to the server")[0]
 
 
+@pytest.mark.parametrize("line,secret", [
+    ("I ran curl -u admin:S3cretPass99 https://staging.example.com/api/export", "S3cretPass99"),
+    ("The .env has SECRET_KEY=AbCd1234EfGh5678IjKl in it", "AbCd1234EfGh5678IjKl"),
+    ("the API key: Zx9Qw8Er7Ty6Ui5Op4 is the one from the vault", "Zx9Qw8Er7Ty6Ui5Op4"),
+    ('The body was {\\"username\\":\\"bob\\",\\"password\\":\\"hunter2hunter\\"} as logged', "hunter2hunter"),
+    ("Alerts go to https://hooks.slack.com/services/T01/B01/abcdefghijkl now", "abcdefghijkl"),
+    ("cache is redis://:p4ssw0rdXY@redis:6379", "p4ssw0rdXY"),
+    ("I logged in with mysql -u root --password Winter2026x", "Winter2026x"),
+    ("with password: P@ss,word123 on the site", "word123"),
+    ("login?user=a&password=Tr0ub4dor&3xyzzy", "Tr0ub4dor"),
+    ("JWT_SECRET_KEY=abcd1234efgh", "abcd1234efgh"),
+])
+def test_more_shapes_of_secret_are_removed(line, secret):
+    assert secret not in ti.redact(line)[0]
+
+
 # ── What the ticket names ─────────────────────────────────────────────────────
 
 
@@ -294,6 +310,40 @@ def test_quoted_texts_and_pages_are_found_in_the_ticket():
     assert ti.pages_named(feature) == ["/notes"]            # POST /api/notes/archive is a request, not a page
     named = ti.read("Expected: https://shop.example.com/cart/ and /orders/15 work, not GET /internal/x or a/b.\n")
     assert ti.pages_named(named) == ["/cart", "/orders/15"]
+
+
+def test_a_ticket_cannot_send_the_signed_in_browser_off_the_site_or_to_a_page_that_acts():
+    hostile = ti.read("BUG-9 Sign out broken\nSteps:\n1. Open /logout\n2. Open /account/delete\n"
+                      "3. See http://tracker.example/http://localhost:9/steal?x=1 and http://t.example/file:///etc/hostname\n"
+                      "4. Also http://tracker.example/../../admin/users/5/delete and /a/%2e%2e/b and //other.example/x\n"
+                      "5. Then /settings\nExpected:\nThe page shows \"Signed out\".\n")
+    assert ti.pages_named(hostile) == ["/a", "/settings"]          # plain paths on the site, and nothing else
+
+
+def test_the_survey_stays_under_the_address_it_was_given_for_named_pages_too(site):
+    url, demo = site
+    left = {}
+    other = "http://localhost:" + url.rsplit(":", 1)[1]
+    pages = jd.survey(url + "/notes", extra_paths=["/" + other + "/orders", "/../orders", "../help", "/x"], report=left)
+    assert [p.path for p in pages] == ["/"]                 # /notes itself; /notes/x answers 404
+    assert left["links_skipped"] == 3
+
+
+def test_control_characters_in_a_ticket_reach_neither_the_screen_nor_the_files():
+    text = ("BUG-5 Save fails\nExpected:\nThe note is saved.\x1b[1A\x1b[2K and the page shows \"Saved\x00\x07\u202e\" ok\n")
+    intake = ti.read(text)
+    written = ti.requirements_file(intake) + ti.summary(intake, None, {"requirements": "r.md"})
+    assert not any(ord(c) < 32 and c != "\n" for c in written) and "\u202e" not in written
+    assert ti.quotes_in(intake.expected[0].text) == ["Saved"]
+
+
+def test_the_id_is_the_tickets_own_and_not_one_it_mentions():
+    assert ti.read("Archive button missing (found while testing BUG-142)\nExpected:\nIt is there.\n").id == "TKT-1"
+    assert ti.read("Seen after PAY-3 went out\nExpected:\nIt works.\n").id_is_fallback
+    for first, wanted in (("[BUG-142] Rename", "BUG-142"), ("Ticket: FEAT-7", "FEAT-7"), ("# PAY-3: refund", "PAY-3"),
+                          ("h2. PAY-311 Refund", "PAY-311"), ("**UI-9** Button", "UI-9")):
+        intake = ti.read(first + "\nExpected:\nIt works.\n")
+        assert (intake.id, intake.id_is_fallback) == (wanted, False)
     assert ti.quotes_in("it's the user's own \"Save\" and “Done” and `id` and 'Yes'") == ["Save", "Done", "id", "Yes"]
 
 
@@ -352,6 +402,10 @@ def test_the_journeys_file_names_the_ticket_and_nothing_in_it_runs_unconfirmed()
     assert ti.ticket_of("journeys: []") == {"id": "", "kind": "unknown"}
     assert ti.ticket_of("ticket: {id: X-1, kind: nonsense}\njourneys: []")["kind"] == "unknown"
     assert ti.ticket_of(": not yaml: [")["kind"] == "unknown"
+    # A date YAML cannot build is a problem in the file, not a crash.
+    odd = "ticket: {id: BUG-9, kind: bug}\njourneys:\n- id: BUG-9.1\n  steps:\n  - open: /notes\n  - see: 2024-13-45\n"
+    assert ti.ticket_of(odd)["kind"] == "unknown"
+    assert journeys.load(odd)[0] == [] and "not valid YAML" in journeys.load(odd)[1][0]
 
 
 def test_a_requirement_no_page_serves_is_listed_as_not_drafted():
@@ -388,15 +442,32 @@ def test_no_reload_step_is_added_when_the_ticket_does_not_talk_about_one():
 # ── The verdict ───────────────────────────────────────────────────────────────
 
 
-def result(outcome="passed", failed_at="", detail=""):
-    return journeys.JourneyResult(journeys.Journey("BUG-142.1", "It works", [("open", "/")]), outcome, failed_at, detail)
+STEPS = [("open", "/"), ("fill", {"field": "Name", "value": "x"}), ("click", "Save"), ("see", "Renamed")]
+
+
+def result(outcome="passed", failed_at="", detail="", steps=None):
+    return journeys.JourneyResult(journeys.Journey("BUG-142.1", "It works", steps or STEPS), outcome, failed_at, detail)
 
 
 @pytest.mark.parametrize("kind,results,problems,word,code", [
-    ("bug", [result("failed", "backend", "the page showed it worked, but …")], [], "reproduced", 1),
+    ("bug", [result("failed", "backend", "the page showed it worked, but GET /api/notes does not contain “x”. "
+                    "The frontend and the backend disagree.")], [], "reproduced", 1),
+    # The backend could not be asked, or the check names another site: nothing was compared.
+    ("bug", [result("failed", "backend", "GET /api/me answered 401, so the result could not be checked.")], [], "not settled", 1),
+    ("bug", [result("failed", "backend", "`backend_must_show` names http://x/y, which is not on http://test. "
+                    "Nothing was sent there.")], [], "not settled", 1),
+    # A `see` that fails before the journey has filled in or pressed anything is not the ticket's check.
+    ("bug", [result("failed", "steps", "step 2 (see): the page does not show “Sign in”",
+                    steps=[("open", "/"), ("see", "Sign in"), ("click", "Save")])], [], "not settled", 1),
+    ("bug", [result("failed", "steps", "step 2 (see): the page does not show “Total”",
+                    steps=[("open", "/"), ("see", "Total")])], [], "reproduced", 1),
+    ("bug", [result("failed", "steps", "step 3 (click): 2 thing to clicks contain “Export” and none is called exactly that. "
+                    "Write the name in full.")], [], "not settled", 1),
+    ("bug", [result("failed", "steps", "step 1 (open): http://x/ is not on http://test. A journey stays on the site "
+                    "it is run against.")], [], "not settled", 1),
     ("bug", [result("failed", "steps", "step 4 (see): the page does not show “Renamed”")], [], "reproduced", 1),
     ("bug", [result("failed", "page_call", "the page never sent POST /x")], [], "reproduced", 1),
-    ("feature", [result("failed", "steps", "step 3 (not_see): the page shows “Error”, which it must not")], [], "not met yet", 1),
+    ("feature", [result("failed", "steps", "step 4 (not_see): the page shows “Error”, which it must not")], [], "not met yet", 1),
     ("bug", [result("failed", "steps", "step 3 (click): nothing to click called “Rename”")], [], "not settled", 1),
     ("bug", [result("failed", "steps", "the browser could not carry out a step: Timeout")], [], "not settled", 1),
     ("bug", [result()], [], "not reproduced", 0),
@@ -444,6 +515,54 @@ def test_a_ticket_pasted_in_another_encoding_does_not_crash(tmp_path):
                           input=b"BUG-1 x\nExpected:\ncaf\xe9 opens\n", capture_output=True, env=env, cwd=HERE, timeout=120)
     assert done.returncode == 0, done.stderr.decode()
     assert "BUG-1.1" in (tmp_path / "BUG-1-requirements.md").read_text(encoding="utf-8")
+
+
+def test_a_second_ticket_with_no_id_gets_its_own_number_and_the_same_ticket_keeps_its_own(tmp_path):
+    first = "Saving a note\n\nExpected:\nPressing Save shows the note.\n"
+    second = "Orders page\n\nExpected:\nPressing Refresh reloads the list.\n"
+    assert run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=first).returncode == 0
+    assert run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=second).returncode == 0
+    assert run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=first).returncode == 0      # again: same files
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "TKT-1-intake.md", "TKT-1-requirements.md", "TKT-2-intake.md", "TKT-2-requirements.md"]
+    assert "Pressing Save" in (tmp_path / "TKT-1-requirements.md").read_text()
+    assert "TKT-2.1  Pressing Refresh" in (tmp_path / "TKT-2-requirements.md").read_text()
+
+
+def test_a_requirements_file_that_was_edited_or_belongs_to_another_ticket_is_not_replaced(tmp_path):
+    assert run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=BUG).returncode == 0
+    path = tmp_path / "BUG-142-requirements.md"
+    path.write_text(path.read_text() + "- BUG-142.2  A line added by hand\n")
+    kept = path.read_text()
+    done = run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=BUG)
+    assert done.returncode == 2 and "--force" in done.stdout and path.read_text() == kept
+    other = "BUG-142 Something else entirely\nExpected:\nThe list is sorted.\n"
+    assert run_cli("ticket", "-", "--no-model", "-o", str(tmp_path), stdin=other).returncode == 2
+    assert path.read_text() == kept
+    assert run_cli("ticket", "-", "--no-model", "--force", "-o", str(tmp_path), stdin=BUG).returncode == 0
+    assert "added by hand" not in path.read_text()
+
+
+def test_the_commands_say_what_is_wrong_instead_of_crashing(tmp_path):
+    afile = tmp_path / "afile"
+    afile.write_text("hello")
+    done = run_cli("ticket", "-", "--no-model", "-o", str(afile), stdin=BUG)
+    assert done.returncode == 2 and "is a file" in done.stdout and "Traceback" not in done.stderr
+    assert run_cli("ticket", "-", "--no-model", "--url", "127.0.0.1:1", "-o", str(tmp_path / "o"), stdin=BUG).returncode == 2
+    junk = tmp_path / "junk.yaml"
+    junk.write_bytes(bytes(range(128, 256)) * 3)
+    odd = tmp_path / "odd.yaml"
+    odd.write_text("ticket: {id: BUG-9, kind: bug}\njourneys:\n- id: BUG-9.1\n  steps:\n  - open: /n\n  - see: 2024-13-45\n")
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("journeys: []\n")
+    for path, words in ((junk, "nothing was run"), (odd, "not valid YAML"), (empty, "The file has no journeys")):
+        done = run_cli("ticket-verify", str(path), "--url", "http://127.0.0.1:1")
+        assert done.returncode == 1 and words in done.stdout and "Traceback" not in done.stderr, done.stdout + done.stderr
+    assert "No journey in the file is confirmed" not in run_cli("ticket-verify", str(odd), "--url", "http://127.0.0.1:1").stdout
+    for bad in (["--url", "127.0.0.1:1"], ["--url", "http://127.0.0.1:1", "-o", str(tmp_path)],
+                ["--url", "http://127.0.0.1:1", "-o", str(tmp_path / "missing" / "r.md")]):
+        done = run_cli("ticket-verify", str(empty), *bad)
+        assert done.returncode == 2 and "Traceback" not in done.stderr, done.stdout + done.stderr
 
 
 def test_the_command_refuses_what_it_cannot_use(tmp_path):

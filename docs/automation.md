@@ -137,6 +137,11 @@ Limits:
 - "Bug or feature" is read from the headings, else asked of the model, else `--kind`.
 - At most 12 requirements and 80 statements per ticket; the summary says what was left out.
 - It reads a pasted ticket. It does not connect to a ticket system.
+- Headings are recognised in English only (Markdown, bold, Jira `h3.` and GitHub issue forms).
+  A ticket in another language, or with other headings, needs a model to pick the statements.
+- Removing secrets can blank part of an ordinary sentence (`token: expired` becomes
+  `token: [removed]`). The summary says how many were removed; put the words back by hand.
+- A ticket with no id in its first lines is numbered `TKT-1`; pass `--id` to name it.
 - The same limits as drafted journeys apply: one page and one button per journey, and it has
   been tried with scripted answers and the demo site only, not with a real model.
 

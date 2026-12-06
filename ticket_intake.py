@@ -63,13 +63,14 @@ _SECRET_PATTERNS = (
     # Authorization and cookie headers: everything after the name.
     re.compile(r"(?im)\b((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)[^\r\n]+"),
     # Bearer / Basic / Token credentials anywhere.
-    re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}"),
+    # The value has to hold a digit or mixed case: "Bearer authentication" and "Basic subscription" are prose.
+    re.compile(r"\b((?i:bearer|basic))(\s+)(?=[A-Za-z0-9._~+/=-]{0,400}?(?:[0-9]|[a-z][A-Z]))[A-Za-z0-9._~+/=-]{8,}"),
     # name = value, where the name says it is a secret. The name may be the end of a longer one (DB_PASSWORD).
-    re.compile(r"(?i)([A-Za-z0-9_.-]*(?:pass(?:word|phrase|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    re.compile(r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,60}?(?:pass(?:word|phrase|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|"
                r"private[_-]?key|client[_-]?secret|credentials?|session[_-]?id|otp)[\"']?)(\s*[:=]\s*)"
-               r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&]+)"),
+               r"(\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;&\"']{4,})"),
     # A user and password inside an address: scheme://user:password@host
-    re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]+:)()[^\s/@]+(?=@)"),
+    re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,20}://[^\s/:@]{1,200}:)()[^\s/@]{1,200}(?=@)"),
     # Shapes of well-known keys, and JSON web tokens.
     re.compile(r"\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)?[-_A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_-]{16,}\b"),
@@ -104,19 +105,22 @@ _SECTIONS = (
         r"definition of done|requirements?|what should happen", re.IGNORECASE)),
     ("actual", re.compile(
         r"actual(?: results?| behaviou?r| outcome)?|observed(?: results?| behaviou?r)?|what happens|what happened|"
-        r"current behaviou?r|instead", re.IGNORECASE)),
+        r"current behaviou?r|instead|what went wrong", re.IGNORECASE)),
     ("steps", re.compile(
         r"steps(?: to reproduce)?|to reproduce|how to reproduce|repro(?:duction)?(?: steps)?|reproduce", re.IGNORECASE)),
     ("other", re.compile(
         r"environment|env|versions?|browser|device|logs?|stack ?trace|attachments?|screenshots?|severity|priority|"
         r"labels?|assignee|reporter|workaround|notes?|additional (?:context|information)|links?", re.IGNORECASE)),
-    ("", re.compile(r"title|summary|description|details|background|context|problem|user story|story|overview",
-                    re.IGNORECASE)),
+    ("", re.compile(r"title|summary|description|details|background|context|problem|user story|story|overview|"
+                    r"describe the (?:bug|problem|issue)|bug description|bug report|issue", re.IGNORECASE)),
 )
 _FEATURE_HEADINGS = re.compile(r"acceptance criteria|acceptance|user story|story|definition of done|requirements?", re.IGNORECASE)
 _USER_STORY = re.compile(r"as an? [\w -]{1,40},? i (?:want|need|would like|can)\b", re.IGNORECASE)
 _TITLE_HEADINGS = re.compile(r"title|summary", re.IGNORECASE)
-_BULLET = re.compile(r"^\s*(?:[-*+•]\s+|\d{1,2}[.)]\s+|\[[ xX]?\]\s+)+")
+# List marks, Jira's "# " numbered item included.
+_BULLET = re.compile(r"^\s*(?:[-*+•]+\s+|#\s+|\d{1,2}[.)]\s+|\[[ xX]?\]\s+)+")
+_JIRA_HEADING = re.compile(r"^\s*h[1-6]\.\s+")
+_CODE_MARK = re.compile(r"^\s*(?:```|\{code(?::[^}]*)?\}|\{noformat\})")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9“\"'(])")
 
 
@@ -153,20 +157,34 @@ class IntakeError(ValueError):
     """The ticket cannot be turned into requirements; the message says what to do."""
 
 
-def _heading(line: str) -> Optional[Tuple[str, str, str]]:
-    """(section, heading words, rest of the line) when the line starts a labelled part of the ticket."""
-    marked = line.lstrip().startswith("#")
-    stripped = line.strip().lstrip("#>").strip()
+def _heading(line: str, first: bool = False) -> Optional[Tuple[str, str, str]]:
+    """(section, heading words, rest of the line) when the line starts a labelled part of the ticket.
+
+    `first`: nothing has been read yet, so a single `# Title` line is the ticket's title and
+    not the first item of a Jira numbered list.
+    """
+    jira = bool(_JIRA_HEADING.match(line))
+    body = _JIRA_HEADING.sub("", line).strip()
+    hashes = len(body) - len(body.lstrip("#"))
+    stripped = body.lstrip("#>").strip()
     stripped = re.sub(r"^[*_]{1,3}(.+?)[*_]{1,3}(\s*:?)", r"\1\2", stripped)        # **Expected**: …
     stripped = re.sub(r"^[*_]{1,3}(.+?:)[*_]{1,3}", r"\1", stripped)                # **Expected:** …
     for section, pattern in _SECTIONS:
         match = re.match(r"(" + pattern.pattern + r")\s*(?::|\s[-–—]\s|$)\s*(.*)$", stripped, re.IGNORECASE)
         if match:
             return section, match.group(1), match.group(2).strip()
-    # A heading this tool does not know: what follows is not assumed to be anything.
-    if marked or (stripped.endswith(":") and 0 < len(stripped.split()) <= 5 and not _BULLET.match(line)):
+    # A heading this tool does not know: what follows is not assumed to be anything. Only a line
+    # marked as a heading counts. A short line ending in a colon ("The page shows:") does not:
+    # what follows it still belongs to the part of the ticket it is in.
+    if stripped and (jira or hashes >= 2 or (hashes == 1 and first)):
         return "", stripped.rstrip(":"), ""
     return None
+
+
+def _lead_in(line: str) -> bool:
+    """A short line that only introduces a list: "The page shows:", "Scenario 1:"."""
+    text = _BULLET.sub("", line).strip()
+    return text.endswith(":") and len(text.split()) <= 5 and not re.search(r"[.!?]\s", text)
 
 
 def split(text: str) -> Tuple[List[Statement], int, str, bool]:
@@ -179,14 +197,18 @@ def split(text: str) -> Tuple[List[Statement], int, str, bool]:
     left_out = 0
     section, title, feature_heading = "", "", False
     in_code = False
-    for number, raw in enumerate(text[:MAX_TICKET_CHARS].splitlines(), 1):
-        if raw.strip().startswith("```"):
-            in_code = not in_code
+    for number, raw in enumerate(text.splitlines(), 1):
+        mark = _CODE_MARK.match(raw)
+        if mark:
+            # A block opened and closed on one line is skipped and opens nothing.
+            rest = raw[mark.end():]
+            if not ("```" in rest or "{code}" in rest or "{noformat}" in rest):
+                in_code = not in_code
             continue
         if not raw.strip():
             continue
         body = raw
-        heading = None if in_code else _heading(raw)
+        heading = None if in_code else _heading(raw, first=not statements and not title)
         if heading is not None:
             section, words, body = heading
             if _FEATURE_HEADINGS.fullmatch(words.strip()):
@@ -200,8 +222,10 @@ def split(text: str) -> Tuple[List[Statement], int, str, bool]:
                         p.fullmatch(words.strip()) for _, p in _SECTIONS):
                     title = journey_drafts._one_line(words, 160)
                 continue
+        if heading is None and not in_code and _lead_in(body):
+            continue
         body = _BULLET.sub("", body).strip().strip("|").strip()
-        if not body or not re.search(r"[A-Za-z0-9]", body):
+        if not body or not re.search(r"\w", body):
             continue
         pieces = [body] if in_code or len(body) <= MAX_STATEMENT_CHARS else _SENTENCE_END.split(body)
         for piece in pieces:
@@ -231,7 +255,7 @@ def ticket_id(text: str, given: str = "") -> str:
         match = ID_PATTERN.search(line)
         if match:
             return match.group(1).split(".")[0]
-    return "TICKET-1"
+    return "TKT-1"       # an id the requirements reader accepts: 2 to 5 capital letters
 
 
 # ── Asking the model ──────────────────────────────────────────────────────────
@@ -286,12 +310,14 @@ def read(text: str, backend=None, given_id: str = "", kind: str = "") -> Intake:
     """Read a ticket. `backend` may be None: then only the ticket's own headings are used."""
     if kind and kind not in ("bug", "feature"):
         raise IntakeError("--kind is bug or feature")
-    clean, redacted = redact(text)
+    clean, redacted = redact(text[:MAX_TICKET_CHARS])
     statements, left_out, title, feature_heading = split(clean)
     if not statements:
         raise IntakeError("The ticket is empty: there is no sentence in it.")
     intake = Intake(ticket_id(clean, given_id), title=title, statements=statements, redacted=redacted,
                     left_out=left_out)
+    if len(text) > MAX_TICKET_CHARS:
+        intake.notes.append(f"The ticket is very long: only its first {MAX_TICKET_CHARS} characters were read.")
     if left_out:
         intake.notes.append(f"The ticket is long: {left_out} statement(s) after the first {MAX_STATEMENTS} were not read.")
     by_section = {name: [s for s in statements if s.section == name] for name in ("expected", "actual", "steps")}

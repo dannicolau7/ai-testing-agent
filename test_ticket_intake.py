@@ -146,7 +146,7 @@ def test_text_in_the_ticket_cannot_give_the_model_orders_or_break_out_of_its_lin
 def test_the_kind_can_be_given_and_the_id_is_checked():
     assert ti.read(BUG, kind="feature").kind == "feature"
     assert ti.read("Expected: it works", given_id="UI-3").requirements[0].id == "UI-3.1"
-    assert ti.read("Expected: it works").id == "TICKET-1"
+    assert ti.read("Expected: it works").id == "TKT-1"
     for bad in ("142", "bug-1", "BUG-1.2", "X-1; rm -rf", "../BUG-1"):
         with pytest.raises(ti.IntakeError):
             ti.read("Expected: it works", given_id=bad)
@@ -170,6 +170,73 @@ def test_a_long_ticket_is_cut_and_says_so_and_code_blocks_are_not_requirements()
     assert any("long" in n for n in intake.notes) and any("left out" in n for n in intake.notes)
     logged = ti.read("Expected:\nIt works.\n```\nActual: boom\nExpected: from a log\n```\n")
     assert [s.text for s in logged.expected] == ["It works."]
+
+
+def test_a_ticket_with_no_id_still_gives_requirements_the_audit_can_read():
+    github = ("### Describe the bug\n\nThe basket total is not updated after removing an item.\n\n"
+              "### Expected behavior\n\nThe total only counts the items left in the basket.\n\n"
+              "### To Reproduce\n\n1. Go to /basket\n2. Click Remove\n")
+    intake = ti.read(github)
+    assert intake.id == "TKT-1" and intake.kind == "bug"
+    assert intake.title == "The basket total is not updated after removing an item."     # not the form's heading
+    assert [s.text for s in intake.steps] == ["Go to /basket", "Click Remove"]
+    reqs = traceability.extract_requirements(ti.requirements_file(intake))
+    assert [(r.id, r.text) for r in reqs] == [("TKT-1.1", "The total only counts the items left in the basket.")]
+
+
+def test_a_line_that_introduces_a_list_does_not_end_the_expected_part():
+    listed = ("BUG-9 Save is lost\n\nExpected:\nThe note is saved.\nThe page shows:\n- the new title\n"
+              "- a \"Saved\" badge\n\nActual:\nNothing is saved. The console shows:\nTypeError\n")
+    intake = ti.read(listed)
+    assert [s.text for s in intake.expected] == ["The note is saved.", "the new title", "a \"Saved\" badge"]
+    assert [s.text for s in intake.actual] == ["Nothing is saved. The console shows:", "TypeError"]
+    scenarios = ("FEAT-12 Archive notes\n\nAcceptance criteria:\n\nScenario 1:\nGiven I am on /notes\n"
+                 "When I press \"Archive all\"\nThen the page shows \"Archived\"\n\nScenario 2:\n"
+                 "Given I am signed out\nThen I cannot archive notes\n")
+    intake = ti.read(scenarios)
+    assert intake.kind == "feature" and len(intake.expected) == 5
+    assert intake.expected[2].text == "Then the page shows \"Archived\""
+
+
+def test_a_jira_export_is_read():
+    jira = ("h2. PAY-311 Refund button does nothing\n\nh3. Environment\nstaging, Chrome 126\n\n"
+            "h3. Steps to Reproduce\n# Open /orders\n# Click *Refund* on the first order\n# Confirm the dialog\n\n"
+            "h3. Expected Result\nThe order status changes to \"Refunded\".\n\nh3. Actual Result\n"
+            "Nothing happens. Console shows:\n{code}\nExpected: from a log\n{code}\nThe button stays grey.\n")
+    intake = ti.read(jira)
+    assert (intake.id, intake.kind, intake.title) == ("PAY-311", "bug", "Refund button does nothing")
+    assert [s.text for s in intake.steps] == ["Open /orders", "Click *Refund* on the first order", "Confirm the dialog"]
+    assert [s.text for s in intake.expected] == ["The order status changes to \"Refunded\"."]
+    assert [s.text for s in intake.actual] == ["Nothing happens. Console shows:", "The button stays grey."]
+    assert not any(s.text.startswith(("h3.", "{code")) for s in intake.statements)
+
+
+def test_a_code_block_on_one_line_does_not_swallow_the_rest_of_the_ticket():
+    text = "BUG-10 Save crashes\n\n```TypeError: x is undefined```\n\nExpected:\nThe note is saved.\n\nActual:\nThe page goes blank.\n"
+    intake = ti.read(text)
+    assert [s.text for s in intake.expected] == ["The note is saved."]
+    assert [s.text for s in intake.actual] == ["The page goes blank."]
+
+
+def test_a_ticket_in_another_script_is_read():
+    mixed = ti.read("BUG-3 Заметка\n\nExpected:\nЗаметка сохраняется.\nThe badge shows Saved.\n")
+    assert [s.text for s in mixed.expected] == ["Заметка сохраняется.", "The badge shows Saved."]
+    # Headings in another language are not known, so a model is asked; the ticket is not called empty.
+    russian = "Ожидаемый результат:\nЗаметка сохраняется после перезагрузки.\n\nФактический результат:\nЗаметка теряется.\n"
+    intake = ti.read(russian, Scripted("1", "1", "2"))
+    assert [s.text for s in intake.expected] == ["Заметка сохраняется после перезагрузки."]
+    with pytest.raises(ti.IntakeError, match="Expected:"):
+        ti.read(russian)
+
+
+def test_a_very_long_line_does_not_hang_and_a_very_long_ticket_says_it_was_cut():
+    import time
+    started = time.time()
+    intake = ti.read("BUG-1 Crash\n\nExpected:\nThe page loads.\n\nLogs:\n" + "a" * 60000 + "\n" + "ab." * 20000 + "\n")
+    assert time.time() - started < 5
+    assert [s.text for s in intake.expected] == ["The page loads."]
+    long = ti.read("Expected:\nIt works.\n" + "x " * ti.MAX_TICKET_CHARS)
+    assert any("very long" in note for note in long.notes)
 
 
 # ── Secrets ───────────────────────────────────────────────────────────────────
@@ -206,6 +273,14 @@ def test_ordinary_text_is_not_taken_for_a_secret():
     text = ("The password field is too short. The token count is shown twice. Use the key on the left.\n"
             "See https://example.com/orders/15 and /settings/profile.")
     assert ti.redact(text) == (text, 0)
+    for sentence in ("Users on the Basic subscription see the upgrade banner.",
+                     "The error says \"Wrong password: 3 attempts left\".",
+                     "Bearer authentication is used by the mobile app."):
+        assert ti.redact(sentence) == (sentence, 0)
+    # A secret in JSON, and one written with a name in front, still go.
+    assert "hunter22" not in ti.redact('{"user": "a", "password": "hunter22"}')[0]
+    assert "s3cr3t" not in ti.redact("export APP_SECRET=s3cr3t")[0]
+    assert "dXNlcjpwYXNzMTIz" not in ti.redact("sent Basic dXNlcjpwYXNzMTIz to the server")[0]
 
 
 # ── What the ticket names ─────────────────────────────────────────────────────
@@ -361,6 +436,14 @@ def test_the_command_writes_the_files_with_no_model_and_reads_a_pasted_ticket(tm
     assert "demo-not-a-real-token-123456" not in everything
     assert "likely secret" in everything and "no `--url` was given" in everything
     assert "BUG-142.1" in (tmp_path / "BUG-142-requirements.md").read_text()
+
+
+def test_a_ticket_pasted_in_another_encoding_does_not_crash(tmp_path):
+    env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(HERE)}
+    done = subprocess.run([sys.executable, str(HERE / "cli.py"), "ticket", "-", "--no-model", "-o", str(tmp_path)],
+                          input=b"BUG-1 x\nExpected:\ncaf\xe9 opens\n", capture_output=True, env=env, cwd=HERE, timeout=120)
+    assert done.returncode == 0, done.stderr.decode()
+    assert "BUG-1.1" in (tmp_path / "BUG-1-requirements.md").read_text(encoding="utf-8")
 
 
 def test_the_command_refuses_what_it_cannot_use(tmp_path):

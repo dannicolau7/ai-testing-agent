@@ -1438,7 +1438,8 @@ def cmd_ticket(args):
     import ticket_intake
 
     try:
-        text = sys.stdin.read() if args.ticket == '-' else Path(args.ticket).read_text(encoding='utf-8', errors='replace')
+        raw = sys.stdin.buffer.read() if args.ticket == '-' else Path(args.ticket).read_bytes()
+        text = raw.decode('utf-8', errors='replace')
     except OSError as exc:
         print(f"❌ Cannot read the ticket: {exc}")
         sys.exit(2)
@@ -2145,7 +2146,7 @@ Examples:
         help='Turn a pasted bug report or feature request into requirements and draft journeys, for a person to confirm'
     )
     ticket_parser.add_argument('ticket', help="A text file holding the ticket, or - to read it from standard input")
-    ticket_parser.add_argument('--id', help='The ticket id, e.g. BUG-142 (default: the first id in the ticket, else TICKET-1)')
+    ticket_parser.add_argument('--id', help='The ticket id, e.g. BUG-142 (default: the first id in the ticket, else TKT-1)')
     ticket_parser.add_argument('--kind', choices=['bug', 'feature'], help='Say what it is instead of working it out')
     ticket_parser.add_argument('--app', help='Root directory of the application source (for its routes)')
     ticket_parser.add_argument('--url', help='Where the application runs (a TEST environment); needed to draft journeys')

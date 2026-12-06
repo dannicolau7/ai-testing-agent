@@ -87,6 +87,11 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
             # A draft (journey_drafts.py) that nobody has read yet. It is never run.
             problems.append(f"{label}: a draft that is not confirmed was left out. Read it, then set `confirmed: true`.")
             continue
+        near = [k for k in entry if isinstance(k, str) and k != "confirmed"
+                and k.strip().lower().replace("_", "").replace("-", "").startswith("confirm")] if isinstance(entry, dict) else []
+        if near:
+            problems.append(f"{label}: has `{near[0]}` where `confirmed` was meant, so it was left out.")
+            continue
         if not isinstance(entry, dict) or not isinstance(entry.get("steps"), list) or not entry["steps"]:
             problems.append(f"{label}: needs a list of steps")
             continue
@@ -130,21 +135,58 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
     return journeys, problems
 
 
-def _field(page, name: str):
-    """A form field by its label, then its placeholder, then its name attribute."""
-    for locator in (page.get_by_label(name, exact=False), page.get_by_placeholder(name, exact=False),
-                    page.locator(f'[name="{name}"]')):
+def _css_text(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _only(page, exact: list, loose: list, what: str, name: str):
+    """The one element a step names.
+
+    An exact match wins. Without one, a match on part of the text is used only when a single
+    element matches: `click: Save` must not press "Delete all saved notes" because it comes
+    first in the page.
+    """
+    for locator in exact:
         if locator.count() > 0:
             return locator.first
+    for locator in loose:
+        count = locator.count()
+        if count == 1:
+            return locator.first
+        if count > 1:
+            raise _StepFailed(f"{count} {what}s contain “{name}” and none is called exactly that. "
+                              "Write the name in full.")
     return None
+
+
+def _field(page, name: str):
+    """A form field by its label, then its placeholder, then its name attribute."""
+    return _only(
+        page,
+        [page.get_by_label(name, exact=True), page.get_by_placeholder(name, exact=True),
+         page.locator(f'[name="{_css_text(name)}"]')],
+        [page.get_by_label(name, exact=False), page.get_by_placeholder(name, exact=False)],
+        "field", name)
 
 
 def _clickable(page, text: str):
-    for locator in (page.get_by_role("button", name=text, exact=False), page.get_by_role("link", name=text, exact=False),
-                    page.get_by_text(text, exact=False)):
-        if locator.count() > 0:
-            return locator.first
-    return None
+    return _only(
+        page,
+        [page.get_by_role("button", name=text, exact=True), page.get_by_role("link", name=text, exact=True),
+         page.get_by_text(text, exact=True)],
+        [page.get_by_role("button", name=text, exact=False), page.get_by_role("link", name=text, exact=False),
+         page.get_by_text(text, exact=False)],
+        "thing to click", name=text)
+
+
+def _on_site(origin: str, base_url: str, path: str) -> str:
+    """The address a step or check names, or "" when it is not on the site the journeys run against.
+
+    A journey carries sign-in headers and types into forms, so it never leaves that site.
+    """
+    # "/" is the address the journeys are run against, as it was given: /notes stays /notes, not /notes/.
+    target = urljoin(base_url.rstrip("/") + "/", str(path).lstrip("/")) if str(path).strip("/") else base_url
+    return target if target == origin or target.startswith(origin + "/") else ""
 
 
 def run(journeys: List[Journey], base_url: str, headers: Optional[Dict[str, str]] = None,
@@ -176,7 +218,10 @@ def run(journeys: List[Journey], base_url: str, headers: Optional[Dict[str, str]
 
                 def on_response(response, result=result):
                     request = response.request
-                    if request.resource_type in ("fetch", "xhr") and response.url.startswith(origin):
+                    # Requests a script sends, and a form the browser itself posts.
+                    sent_by_page = request.resource_type in ("fetch", "xhr") or (
+                        request.resource_type == "document" and request.method != "GET")
+                    if sent_by_page and (response.url == origin or response.url.startswith(origin + "/")):
                         result.calls.append((request.method, urlparse(response.url).path or "/", response.status))
 
                 page.on("response", on_response)
@@ -185,18 +230,27 @@ def run(journeys: List[Journey], base_url: str, headers: Optional[Dict[str, str]
                     for number, (kind, value) in enumerate(journey.steps, 1):
                         where = f"step {number} ({kind})"
                         if kind == "open":
-                            response = page.goto(urljoin(base_url.rstrip("/") + "/", str(value).lstrip("/")),
-                                                 wait_until="networkidle")
+                            target = _on_site(origin, base_url, str(value))
+                            if not target:
+                                raise _StepFailed(f"{where}: {str(value)[:80]} is not on {origin}. A journey stays "
+                                                  "on the site it is run against.")
+                            response = page.goto(target, wait_until="networkidle")
                             if response is None or response.status >= 400:
                                 raise _StepFailed(f"{where}: the page {value} answered "
                                                   f"{response.status if response else 'nothing'}")
                         elif kind == "fill":
-                            target = _field(page, str(value["field"]))
+                            try:
+                                target = _field(page, str(value["field"]))
+                            except _StepFailed as unclear:
+                                raise _StepFailed(f"{where}: {unclear}") from None
                             if target is None:
                                 raise _StepFailed(f"{where}: no field called “{value['field']}” on the page")
                             target.fill(str(value["value"]))
                         elif kind == "click":
-                            target = _clickable(page, str(value))
+                            try:
+                                target = _clickable(page, str(value))
+                            except _StepFailed as unclear:
+                                raise _StepFailed(f"{where}: {unclear}") from None
                             if target is None:
                                 raise _StepFailed(f"{where}: nothing to click called “{value}”")
                             target.click()
@@ -229,10 +283,14 @@ def run(journeys: List[Journey], base_url: str, headers: Optional[Dict[str, str]
                         result.detail = (f"the page sent {method} {path} and the server answered {sent[-1][2]}, "
                                          "while the page went on as if it had worked.")
 
-                if result.outcome == "passed" and journey.backend_get:
+                if result.outcome == "passed" and journey.backend_get and not _on_site(origin, base_url, journey.backend_get):
+                    result.outcome, result.failed_at = "failed", "backend"
+                    result.detail = (f"`backend_must_show` names {journey.backend_get[:80]}, which is not on {origin}. "
+                                     "Nothing was sent there.")
+                elif result.outcome == "passed" and journey.backend_get:
                     try:
                         response = context.request.get(
-                            urljoin(base_url.rstrip("/") + "/", journey.backend_get.lstrip("/")),
+                            _on_site(origin, base_url, journey.backend_get),
                             headers=browser_audit.site_headers(headers))
                         body, status = response.text(), response.status
                     except PlaywrightError as exc:

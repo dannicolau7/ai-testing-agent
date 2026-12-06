@@ -227,8 +227,11 @@ from environment variables); tried on both real applications.
 
 Still to do: two small real applications are not many. Sign-in that needs a CSRF token or a
 second factor is not handled. The FastAPI trial is not in CI. Beyond the
-permissions table it settles three kinds of finding. It does not write journeys from requirements, which is the next place a model
-could help, always for a person to confirm.
+permissions table it settles three kinds of finding. `python cli.py draft-journeys` (`journey_drafts.py`) drafts a journey for each requirement
+with a model: the model only picks pages, buttons, fields and routes by number, typed values
+come from fixed rules, and a draft is not run until a person sets `confirmed: true`. It has
+been tried with scripted answers only; running it with a real model on the two real
+applications, and counting how many drafts are right, is the next step.
 
 ## Automated tests to keep (first version built)
 

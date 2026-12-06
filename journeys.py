@@ -11,7 +11,8 @@ load. A journey does what a user would do for one requirement and checks three t
 The third is the point. A page that says "Saved" while the server stored nothing looks
 fine to a user and to a test that only reads the page.
 
-A journey is written by a person, in a small file:
+A journey is written by a person, in a small file (or drafted by `draft-journeys` and then
+read and confirmed by a person; an entry marked `confirmed: false` is never run):
 
     journeys:
       - id: REQ-4
@@ -82,6 +83,10 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
     journeys: List[Journey] = []
     for index, entry in enumerate(entries, 1):
         label = str(entry.get("id") or f"journey {index}") if isinstance(entry, dict) else f"journey {index}"
+        if isinstance(entry, dict) and "confirmed" in entry and entry["confirmed"] is not True:
+            # A draft (journey_drafts.py) that nobody has read yet. It is never run.
+            problems.append(f"{label}: a draft that is not confirmed was left out. Read it, then set `confirmed: true`.")
+            continue
         if not isinstance(entry, dict) or not isinstance(entry.get("steps"), list) or not entry["steps"]:
             problems.append(f"{label}: needs a list of steps")
             continue

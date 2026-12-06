@@ -317,3 +317,284 @@ def test_a_confirmed_draft_runs_and_a_draft_of_a_faulty_feature_fails(site):
     assert results["REQ-1"].outcome == "passed", results["REQ-1"].detail
     # The demo's rename is planted: the page shows the new title, the server keeps the old one.
     assert (results["REQ-2"].outcome, results["REQ-2"].failed_at) == ("failed", "backend"), results["REQ-2"].detail
+
+
+# ── Found in review: what a confirmed draft does must be what the file says ───
+
+import http.server  # noqa: E402
+import json  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+TRICKY = {
+    "/app/": '<h1>Home</h1><a href="/app/trap">Trap</a> <a href="/app/names">Names</a> <a href="/app/aria">Aria</a> '
+             '<a href="/app/hidden">Hidden</a> <a href="/app/classic">Classic</a> <a href="/app/old">Old</a> '
+             '<a href="/app/logout">Sign out</a> <a href="/app/account/delete">Close my account</a> '
+             '<a href="/app/invite?token=abc123">Invite</a> <a href="/outside">Outside</a> '
+             '<a href="/app/http://127.0.0.1:1/login">Elsewhere</a>',
+    "/app/trap": '<h1>Trap</h1><button onclick="hit(\'wipe\')">Delete all saved notes</button> '
+                 '<label>Title <input id="t"></label> <button onclick="hit(\'save\')">Save</button> '
+                 '<button onclick="hit(\'a\')">Export as PDF</button> <button onclick="hit(\'b\')">Export as CSV</button>',
+    "/app/names": '<h1>Names</h1><label>Username <input id="u"></label> <label>Name <input id="n"></label> '
+                  '<label>Frequency note <input id="f"></label> <input name="q" id="q"> '
+                  '<button onclick="hit(JSON.stringify({u: u.value, n: n.value, f: f.value, q: q.value}))">Go</button>',
+    "/app/aria": '<h1>Aria</h1><p>X marks the spot</p><button aria-label="Close dialog" onclick="hit(\'close\')">X</button> '
+                 '<label for="c">Comment</label><input id="c" aria-label="Feedback box">',
+    "/app/hidden": '<h1>Hidden</h1><button>Shown</button><div style="display:none"><label>Reason <input></label>'
+                   '<button>Delete everything</button></div><dialog><button>In a closed dialog</button></dialog>',
+    "/app/classic": '<h1>Classic</h1><form method="post" action="/app/api/classic"><label>Title <input name="title"></label>'
+                    '<label>Plan <select name="plan" required><option>A</option></select></label>'
+                    '<button type="submit">Create</button></form>'
+                    '<form><label>Title <input name="other"></label><button>Search</button></form>',
+    "/app/login": '<h1>Sign in</h1><form><label>Password <input type="password"></label><button>Sign in</button></form>',
+    "/outside": '<h1>Outside</h1><button>Not part of the application</button>',
+}
+HIT = "<script>const hit = (what) => fetch('/app/api/hit', {method: 'POST', body: what});</script>"
+
+
+@pytest.fixture()
+def tricky():
+    """A site with look-alike names, hidden parts, a classic form and links that act. It records every request."""
+    pytest.importorskip("playwright.sync_api")
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code, body, kind="text/html", extra=()):
+            data = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            for name, value in extra:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):  # noqa: N802
+            seen.append(("GET", self.path, "", self.headers.get("Authorization", "")))
+            path = self.path.split("?")[0]
+            if path == "/app/old":
+                self._send(302, "", extra=[("Location", "/app/login")])
+            elif path == "/app/api/notes":
+                self._send(200, "[]", "application/json")
+            elif path in TRICKY:
+                self._send(200, "<!doctype html><title>t</title>" + HIT + TRICKY[path])
+            else:
+                self._send(404, "<h1>Not found</h1>")
+
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+            seen.append(("POST", self.path, body, self.headers.get("Authorization", "")))
+            self._send(200, "<h1>Created</h1>" if self.path.endswith("classic") else "{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        browser_audit.browse(url + "/app/api/notes", max_pages=1)
+    except browser_audit.BrowserUnavailable as exc:
+        server.shutdown()
+        pytest.skip(str(exc))
+    del seen[:]
+    yield url, seen
+    server.shutdown()
+    server.server_close()
+
+
+def run_one(url, steps, **more):
+    entry = {"id": "REQ-1", "name": "x", "steps": steps, **more}
+    loaded, problems = journeys.load(yaml.safe_dump({"journeys": [entry]}))
+    assert problems == []
+    return journeys.run(loaded, url, {"Authorization": "Bearer SECRET"}, timeout_ms=3000)[0]
+
+
+def test_the_survey_only_loads_pages_and_does_not_follow_links_that_act(tricky):
+    url, seen = tricky
+    left = {}
+    pages = {p.path: p for p in jd.survey(url + "/app/", report=left)}
+    assert {method for method, *_ in seen} == {"GET"}                       # nothing was sent, typed or pressed
+    opened = {path for _, path, _, _ in seen}
+    assert not opened & {"/app/logout", "/app/account/delete", "/app/invite?token=abc123"}
+    assert left["links_skipped"] == 3
+    # Addresses are relative to where the journeys will run, and stay inside it.
+    assert "/trap" in pages and "/outside" not in pages and not any("://" in path for path in pages)
+    # A redirect is listed once, under the page the browser landed on.
+    assert "/login" in pages and "/old" not in pages
+    assert [b.text for b in pages["/login"].buttons] == ["Sign in"]
+    # Nothing inside a hidden part or a closed dialog.
+    assert [b.text for b in pages["/hidden"].buttons] == ["Shown"] and pages["/hidden"].fields == []
+    # Names are the ones a step can find again: aria-label first.
+    assert [b.text for b in pages["/aria"].buttons] == ["Close dialog"]
+    assert [f.label for f in pages["/aria"].fields] == ["Feedback box"]
+
+
+def test_the_page_limit_is_reported(tricky):
+    url, _ = tricky
+    left = {}
+    assert len(jd.survey(url + "/app/", max_pages=2, report=left)) == 2
+    assert left["not_opened"] >= 3
+
+
+def test_a_step_acts_on_the_element_with_exactly_that_name(tricky):
+    url, seen = tricky
+    result = run_one(url + "/app", [{"open": "/trap"}, {"click": "Save"}])
+    assert result.outcome == "passed", result.detail
+    assert [body for method, _, body, _ in seen if method == "POST"] == ["save"]      # not "Delete all saved notes"
+    del seen[:]
+    result = run_one(url + "/app", [{"open": "/names"}, {"fill": {"field": "Name", "value": "N"}},
+                                    {"fill": {"field": "q", "value": "Q"}}, {"click": "Go"}])
+    assert result.outcome == "passed", result.detail
+    [body] = [body for method, _, body, _ in seen if method == "POST"]
+    assert json.loads(body) == {"u": "", "n": "N", "f": "", "q": "Q"}
+    del seen[:]
+    result = run_one(url + "/app", [{"open": "/aria"}, {"click": "Close dialog"}])
+    assert result.outcome == "passed" and [b for m, _, b, _ in seen if m == "POST"] == ["close"]
+
+
+def test_a_name_that_fits_several_elements_stops_the_journey_instead_of_guessing(tricky):
+    url, seen = tricky
+    result = run_one(url + "/app", [{"open": "/trap"}, {"click": "Export"}])
+    assert result.outcome == "failed" and "Write the name in full" in result.detail and "step 2 (click)" in result.detail
+    result = run_one(url + "/app", [{"open": "/names"}, {"fill": {"field": "ame", "value": "x"}}])
+    assert result.outcome == "failed" and "2 fields contain" in result.detail
+    assert not [1 for method, *_ in seen if method == "POST"]
+    # One partial match is still enough: journeys written by hand keep working.
+    assert run_one(url + "/app", [{"open": "/trap"}, {"click": "Delete all"}]).outcome == "passed"
+
+
+def test_a_journey_never_leaves_the_site_or_sends_the_sign_in_header_elsewhere(tricky):
+    url, seen = tricky
+    other = "http://localhost:" + url.rsplit(":", 1)[1]                     # same server, another origin
+    for address in ("/" + other + "/app/login", other + "/app/login", "//localhost:1/x"):
+        del seen[:]
+        result = run_one(url, [{"open": address}])
+        assert result.outcome == "failed" and "is not on" in result.detail, address
+        assert seen == []
+        result = run_one(url, [{"open": "/app/"}], backend_must_show={"get": address, "contains": "x"})
+        assert (result.outcome, result.failed_at) == ("failed", "backend") and "Nothing was sent" in result.detail
+        assert [path for _, path, _, _ in seen] == ["/app/"]
+
+
+def test_a_form_the_browser_posts_itself_counts_as_the_request_the_page_sent(tricky):
+    url, _ = tricky
+    result = run_one(url + "/app", [{"open": "/classic"}, {"fill": {"field": "Title", "value": "T"}}, {"click": "Create"},
+                                    {"see": "Created"}], page_must_call="POST /app/api/classic")
+    assert result.outcome == "passed", result.detail
+
+
+def test_a_draft_says_what_it_could_not_fill(tricky):
+    url, _ = tricky
+    pages = jd.survey(url + "/app/")
+    at = [p.path for p in pages if p.buttons].index("/classic") + 1
+    draft = jd.draft_one(REQ, pages, None, Scripted(str(at), "1"))
+    assert any("Plan" in n and "required" in n for n in draft.notes)
+    # The second form's field shares its label with the first form's, so it cannot be reached by name.
+    search = jd.draft_one(REQ, pages, None, Scripted(str(at), "2"))
+    assert search.steps == [("open", "/classic"), ("click", "Search")]
+    assert any("also called “Title”" in n for n in search.notes)
+
+
+def test_a_button_outside_any_form_is_offered_every_field_on_the_page():
+    page = jd.PageSurvey("/n", "N", [jd.FieldSeen("Title", "text", 0)], [jd.ButtonSeen("Save", -1)])
+    backend = Scripted("1", "1", "1")
+    draft = jd.draft_one(REQ, [page], None, backend)
+    assert ("fill", {"field": "Title", "value": "Draft REQ-4 title"}) in draft.steps
+    assert len(backend.asked) == 3
+
+
+def test_lists_cut_short_are_recorded():
+    page = jd.PageSurvey("/big", "Big", [jd.FieldSeen(f"F{i}") for i in range(45)],
+                         [jd.ButtonSeen(f"B{i}") for i in range(45)])
+    model = model_with(*[f"POST /api/r{i}" for i in range(70)])
+    draft = jd.draft_one(REQ, [page], model, Scripted("1", "1", "0", "0"))
+    assert len([d for d in draft.discarded if "not shown to the model" in d]) == 3
+
+
+@pytest.mark.parametrize("answer", ["not 3", "never 2", "except 1", "maybe 2", "٣", "３", "page 2 or 3"])
+def test_a_hedged_or_negated_answer_is_not_a_choice(answer):
+    assert jd._pick(answer, 5) is None
+    assert jd._pick_many(answer, 5) is None
+
+
+@pytest.mark.parametrize("answer,number", [("3", 3), ("Answer: 3", 3), ("The answer is 3.", 3), ("option 2", 2), ("(4)", 4)])
+def test_a_plain_answer_is_still_read(answer, number):
+    assert jd._pick(answer, 5) == number
+
+
+@pytest.mark.parametrize("key", ["Confirmed", "confirm", "confirmed ", "CONFIRMED", "is_confirmed"[3:]])
+def test_a_misspelt_confirmed_key_never_lets_a_draft_run(key):
+    text = yaml.safe_dump({"journeys": [{"id": "REQ-1", "name": "x", key: False, "steps": [{"open": "/"}]}]})
+    loaded, problems = journeys.load(text)
+    assert loaded == [] and len(problems) == 1
+
+
+def test_a_requirement_with_no_text_is_not_sent_to_the_model():
+    backend = Scripted()
+    draft = jd.draft_one(Requirement("REQ-9", "", 1), [notes_page()], None, backend)
+    assert not draft.drafted and "no text" in draft.why_not and backend.asked == []
+
+
+def cli(*args, env=None):
+    import os
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("ATA_MODEL", "ANTHROPIC"))}
+    base.update({"PYTHONPATH": str(HERE), **(env or {})})
+    return subprocess.run([sys.executable, str(HERE / "cli.py"), *args], capture_output=True, text=True,
+                          env=base, cwd=HERE, timeout=120)
+
+
+def test_the_command_does_not_replace_a_file_someone_may_have_confirmed(tmp_path):
+    reqs = tmp_path / "reqs.md"
+    reqs.write_text("REQ-1 A user can add a note\n")
+    out = tmp_path / "drafts.yaml"
+    out.write_text("journeys: []  # confirmed by hand\n")
+    done = cli("draft-journeys", str(HERE), "-r", str(reqs), "--url", "http://127.0.0.1:1", "-o", str(out),
+               env={"ATA_MODEL_URL": "http://127.0.0.1:1/v1"})
+    assert done.returncode == 2 and "--force" in done.stdout
+    assert out.read_text() == "journeys: []  # confirmed by hand\n"
+
+
+def test_the_command_writes_only_unconfirmed_drafts(site, tmp_path):
+    """The whole command, with a stand-in for a local model that answers over HTTP."""
+    url, demo = site
+    answers = ["1", "1", "1"]
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            data = json.dumps({"choices": [{"message": {"content": answers.pop(0) if answers else "0"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    try:
+        reqs = tmp_path / "reqs.md"
+        reqs.write_text("REQ-1 A user can add a note\n")
+        out = tmp_path / "drafts.yaml"
+        before = (list(demo.notes), dict(demo.calls))
+        done = cli("draft-journeys", str(tmp_path), "-r", str(reqs), "--url", url + "/notes", "-o", str(out),
+                   env={"ATA_MODEL_URL": f"http://127.0.0.1:{model.server_port}/v1", "ATA_MODEL_NAME": "stand-in"})
+        assert done.returncode == 0, done.stdout + done.stderr
+        data = yaml.safe_load(out.read_text())
+        assert [entry["confirmed"] for entry in data["journeys"]] == [False]
+        assert "confirmed: true" not in out.read_text().split("journeys:")[1]
+        assert (list(demo.notes), dict(demo.calls)) == before               # the command changed nothing
+        assert journeys.load(out.read_text())[0] == []
+        # Confirmed, it runs against the same address the command was given.
+        confirmed, _ = journeys.load(out.read_text().replace("confirmed: false", "confirmed: true"))
+        assert journeys.run(confirmed, url + "/notes")[0].outcome == "passed"
+        unreachable = cli("draft-journeys", str(tmp_path), "-r", str(reqs), "--url", "http://127.0.0.1:1",
+                          "-o", str(tmp_path / "none.yaml"), env={"ATA_MODEL_URL": f"http://127.0.0.1:{model.server_port}/v1"})
+        assert unreachable.returncode == 2 and "could not be opened" in unreachable.stdout
+        assert not (tmp_path / "none.yaml").exists()
+    finally:
+        model.shutdown()
+        model.server_close()

@@ -179,7 +179,7 @@ the demo site it catches a page that shows a rename the server never stored, and
 that reports success after the server answered "not found".
 
 Still to do: both have been run on the demo site only. `browse` does not sign in through a
-login form. Journeys are written by a person, not generated from requirements; they are
+login form. Journeys are written by a person, or drafted by `draft-journeys` and confirmed by one; they are
 not undone afterwards; and their backend check is "the response contains this text". It does not yet
 check that a control hidden in the interface is also refused by the server; the generated
 permission tests cover the server side of that.
@@ -241,7 +241,7 @@ reached, and a test for every journey. Tried on both real applications and the d
 the FastAPI template its one failure is a real fault in that application.
 
 Still to do: one signed-in role only. Reply fields are checked for presence, not type.
-Journeys are still written by a person. Nothing a run creates is cleaned up.
+Journeys are written or confirmed by a person. Nothing a run creates is cleaned up.
 
 ## From findings to proof (built)
 

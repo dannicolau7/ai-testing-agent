@@ -5,7 +5,8 @@ A journey (journeys.py) carries a requirement out in the page and checks the bac
 Writing one by hand for every requirement is the slow part. Here the tool drafts them:
 
 1. A browser opens the application's pages and lists what is on each: the fields a user can
-   fill in and the buttons a user can press. Nothing is clicked or typed.
+   fill in and the buttons a user can press. Nothing is clicked or typed. Links are followed
+   by loading them, except ones that look like signing out or deleting.
 2. For each requirement a model is asked a few multiple-choice questions: on which page is
    this done, which button does it, which fields are filled in first, which request should
    the page send, and which request would show the result.
@@ -18,7 +19,8 @@ The model proposes; it does not decide, and it cannot make anything up:
   a route that is not there, and an answer that is not a number on the list is thrown away
   and recorded.
 - It writes no test content. What is typed into each field is chosen by fixed rules from the
-  field's type, and the text the journey then looks for is that same typed value.
+  field's type, the requirement's id and the field's own label, and the text the journey then
+  looks for is that same typed value.
 - Nothing is run. A draft is skipped by `journey`, `agent` and `automate` until a person has
   read it and set `confirmed: true`. A draft can save or delete, like any journey.
 
@@ -81,6 +83,8 @@ class PageSurvey:
     heading: str = ""
     fields: List[FieldSeen] = field(default_factory=list)
     buttons: List[ButtonSeen] = field(default_factory=list)
+    # Fields left out because an earlier field on the page has the same label: (label, form).
+    same_label: List[Tuple[str, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -108,17 +112,24 @@ _SURVEY_JS = r"""
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 80);
   const forms = Array.from(document.forms);
   const visible = (e) => {
-    const style = getComputedStyle(e);
-    return style.display !== 'none' && style.visibility !== 'hidden';
+    // Inside a closed dialog or a collapsed menu an element has no box: a user cannot use it.
+    if (typeof e.checkVisibility === 'function') {
+      if (!e.checkVisibility({ checkVisibilityCSS: true })) return false;
+    } else {
+      const style = getComputedStyle(e);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+    }
+    return e.getClientRects().length > 0;
   };
   const labelOf = (e) => {
-    let text = '';
-    if (e.labels && e.labels.length) {
+    // The order a browser uses to name a field: aria-label wins over a <label>.
+    let text = clean(e.getAttribute('aria-label'));
+    if (!text && e.labels && e.labels.length) {
       const copy = e.labels[0].cloneNode(true);
       copy.querySelectorAll('input,select,textarea,button').forEach((c) => c.remove());
       text = clean(copy.innerText || copy.textContent);
     }
-    return text || clean(e.getAttribute('aria-label')) || clean(e.getAttribute('placeholder')) || clean(e.getAttribute('name'));
+    return text || clean(e.getAttribute('placeholder')) || clean(e.getAttribute('name'));
   };
   const fields = Array.from(document.querySelectorAll('input, textarea, select'))
     .filter((e) => visible(e) && !e.disabled && !e.readOnly)
@@ -131,7 +142,7 @@ _SURVEY_JS = r"""
   const buttons = Array.from(document.querySelectorAll('button, input[type=submit], input[type=button], [role=button]'))
     .filter((e) => visible(e) && !e.disabled)
     .map((e) => ({
-      text: clean(e.innerText || e.value || e.getAttribute('aria-label')),
+      text: clean(e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('title')),
       form: forms.indexOf(e.form || e.closest('form')),
     }));
   const h = document.querySelector('h1, h2');
@@ -153,7 +164,10 @@ def page_from(path: str, raw: dict) -> PageSurvey:
         if not isinstance(item, dict):
             continue
         label, kind = _one_line(item.get("label"), 80), str(item.get("type") or "text").lower()
-        if not label or kind in _NOT_FIELDS or label.lower() in seen_fields:
+        if not label or kind in _NOT_FIELDS:
+            continue
+        if label.lower() in seen_fields:
+            survey.same_label.append((label, _int(item.get("form"))))
             continue
         seen_fields.add(label.lower())
         survey.fields.append(FieldSeen(label, kind, _int(item.get("form")), bool(item.get("required"))))
@@ -168,12 +182,24 @@ def page_from(path: str, raw: dict) -> PageSurvey:
     return survey
 
 
+# Links the survey does not follow: opening them is itself an action, or they carry a secret.
+_LINK_ACTS = re.compile(r"log[ _-]?out|sign[ _-]?out|delete|remove|destroy|unsubscribe|revoke|deactivate", re.IGNORECASE)
+_QUERY_SECRET = re.compile(r"(?:^|[?&])[^=&]*(?:token|key|sig|signature|session|auth|code|pass(?:word)?|secret)[^=&]*=",
+                           re.IGNORECASE)
+
+
 def survey(start: str, extra_paths: Optional[List[str]] = None, max_pages: int = 25,
-           headers: Optional[Dict[str, str]] = None, timeout_ms: int = 15000) -> List[PageSurvey]:
+           headers: Optional[Dict[str, str]] = None, timeout_ms: int = 15000,
+           report: Optional[dict] = None) -> List[PageSurvey]:
     """Open the start page, follow same-site links, and list each page's fields and buttons.
 
-    Nothing is typed and nothing is clicked. `extra_paths` are pages to open as well, for
-    pages no link leads to.
+    Nothing is typed and nothing is clicked. A link is followed with a plain page load, so a
+    link that signs out or deletes when merely opened is not followed, and neither is one
+    whose address carries a token. `extra_paths` are pages to open as well, for pages no link
+    leads to. `report`, when given, is filled with what was left out: `not_opened` (pages past
+    the limit) and `links_skipped`.
+
+    Page addresses are recorded relative to `start`, the way a journey's `open` step is read.
     """
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -184,8 +210,11 @@ def survey(start: str, extra_paths: Optional[List[str]] = None, max_pages: int =
 
     parsed = urlparse(start)
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    queue = [start] + [urljoin(origin + "/", str(p).lstrip("/")) for p in (extra_paths or [])]
+    base = parsed.path.rstrip("/")            # journeys are run against `start`, so paths are relative to it
+    queue = [start] + [urljoin(origin + base + "/", str(p).lstrip("/")) for p in (extra_paths or [])]
     visited: set = set()
+    listed: set = set()
+    skipped = 0
     pages: List[PageSurvey] = []
     with sync_playwright() as p:
         try:
@@ -209,26 +238,50 @@ def survey(start: str, extra_paths: Optional[List[str]] = None, max_pages: int =
                     kind = (response.headers.get("content-type") or "").lower()
                     if kind and "html" not in kind:
                         continue
+                    # Where the browser ended up: a redirect to a sign-in page must not be listed
+                    # under the address that was asked for.
+                    url = urldefrag(page.url)[0]
                     raw = page.evaluate(_SURVEY_JS)
-                    links = page.eval_on_selector_all("a[href]", "els => els.map(e => e.getAttribute('href'))")
+                    links = page.eval_on_selector_all(
+                        "a[href]", "els => els.map(e => [e.getAttribute('href'), (e.innerText || '').slice(0, 80)])")
                 except PlaywrightError:
                     continue
                 finally:
                     page.close()
-                path = urlparse(url).path or "/"
-                if urlparse(url).query:
-                    path += "?" + urlparse(url).query
+                visited.add(url)
+                landed = urlparse(url)
+                path = landed.path or "/"
+                if not (url == origin or url.startswith(origin + "/")) or url in listed:
+                    continue
+                if base and path != base and not path.startswith(base + "/"):
+                    continue                      # outside the part of the site the journeys run against
+                path = path[len(base):] or "/"
+                if landed.query:
+                    path += "?" + landed.query
+                # An address a step could not name safely, or one the model's prompt should not carry.
+                if path != _one_line(path, 200) or '"' in path or path.startswith("//") or "://" in path.split("?")[0]:
+                    continue
+                listed.add(url)
                 pages.append(page_from(path, raw if isinstance(raw, dict) else {}))
-                for href in links or []:
+                for link in links or []:
+                    href, text = (link + ["", ""])[:2] if isinstance(link, list) else (link, "")
                     if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
                         continue
                     target = urldefrag(urljoin(url, href))[0]
-                    if (target == origin or target.startswith(origin + "/")) and target not in visited \
-                            and not browser_audit._STATIC.search(urlparse(target).path):
-                        queue.append(target)
+                    if not (target == origin or target.startswith(origin + "/")) or target in visited \
+                            or target in queue or browser_audit._STATIC.search(urlparse(target).path):
+                        continue
+                    if _LINK_ACTS.search(text or "") or _LINK_ACTS.search(urlparse(target).path) \
+                            or _QUERY_SECRET.search("?" + urlparse(target).query):
+                        skipped += 1
+                        continue
+                    queue.append(target)
         finally:
             context.close()
             browser.close()
+    if report is not None:
+        report["not_opened"] = len([u for u in dict.fromkeys(queue) if urldefrag(u)[0] not in visited])
+        report["links_skipped"] = skipped
     return pages
 
 
@@ -332,7 +385,8 @@ def _numbered(items: List[str]) -> str:
 def _pick(answer: str, count: int) -> Optional[int]:
     """The number the model chose, or None when the answer is not one number on the list."""
     # "3", "3.", "(3)", "Answer: 3". Not "-1", "1.5" or "1 or 2": those are not one choice.
-    match = re.fullmatch(r"(?:[A-Za-z ]{0,12}(?:[:=]\s*|\s))?[(\[#]?(\d{1,3})[)\].]?", answer.strip())
+    match = re.fullmatch(r"(?:(?:the\s+)?(?:answer|option|choice|number)(?:\s+is)?\s*[:=]?\s*)?[(\[#]?([0-9]{1,3})[)\].]?",
+                         answer.strip(), re.IGNORECASE)
     if match is None or int(match.group(1)) > count:
         return None
     return int(match.group(1))
@@ -341,9 +395,9 @@ def _pick(answer: str, count: int) -> Optional[int]:
 def _pick_many(answer: str, count: int) -> Optional[List[int]]:
     """The numbers the model chose, in order and once each. None when the answer is not a list of them."""
     text = answer.strip()
-    if not re.fullmatch(r"\d{1,3}(?:\s*(?:,|;|\band\b|\s)\s*\d{1,3}){0,20}\.?", text):
+    if not re.fullmatch(r"[0-9]{1,3}(?:\s*(?:,|;|\band\b|\s)\s*[0-9]{1,3}){0,20}\.?", text):
         return None
-    numbers = [int(n) for n in re.findall(r"\d{1,3}", text)]
+    numbers = [int(n) for n in re.findall(r"[0-9]{1,3}", text)]
     if not numbers or any(n > count for n in numbers):
         return None
     chosen: List[int] = []
@@ -364,6 +418,9 @@ def _ask(backend, question: str, count: int, draft: Draft, about: str, many: boo
 def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel], backend) -> Draft:
     """Draft a journey for one requirement, or say why none was drafted."""
     draft = Draft(req.id, _one_line(req.text, 160) or req.id)
+    if not _one_line(req.text, 160):
+        draft.why_not = "the requirement has no text on its line"
+        return draft
     usable = [p for p in pages if p.buttons][:MAX_PAGES_LISTED]
     if not usable:
         draft.why_not = "no page with a button was found"
@@ -373,7 +430,7 @@ def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel],
     text = _quote(req.text)
 
     def describe(page: PageSurvey) -> str:
-        parts = [page.path]
+        parts = [_quote(page.path)]
         if page.heading:
             parts.append(f'"{_quote(page.heading)}"')
         if page.fields:
@@ -390,6 +447,8 @@ def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel],
     page = usable[picked - 1]
 
     buttons = page.buttons[:MAX_CHOICES_LISTED]
+    if len(page.buttons) > MAX_CHOICES_LISTED:
+        draft.discarded.append(f"{len(page.buttons) - MAX_CHOICES_LISTED} button(s) on {page.path} were not shown to the model")
     picked = _ask(backend, Q_BUTTON.format(text=text, page=page.path, choices=_numbered([_quote(b.text) for b in buttons])),
                   len(buttons), draft, "button")
     if not picked:
@@ -402,7 +461,10 @@ def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel],
     if button.form >= 0:
         chosen = [f for f in page.fields if f.form == button.form]
     else:
-        loose = [f for f in page.fields if f.form < 0][:MAX_CHOICES_LISTED]
+        # The button is in no form, so any field on the page may belong to it.
+        if len(page.fields) > MAX_CHOICES_LISTED:
+            draft.discarded.append(f"{len(page.fields) - MAX_CHOICES_LISTED} field(s) on {page.path} were not shown to the model")
+        loose = page.fields[:MAX_CHOICES_LISTED]
         chosen = []
         if loose:
             numbers = _ask(backend, Q_FIELDS.format(text=text, button=_quote(button.text), page=page.path,
@@ -418,12 +480,17 @@ def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel],
     for seen in chosen:
         value = value_for(seen, req.id)
         if value is None:
-            draft.notes.append(f"The field “{seen.label}” ({seen.type}) is not filled in: a `fill` step cannot set it.")
+            draft.notes.append(f"The field “{seen.label}” ({seen.type}) is not filled in: a `fill` step cannot set it."
+                               + (" It is required, so the form will not be sent as drafted." if seen.required else ""))
             continue
         draft.steps.append(("fill", {"field": seen.label, "value": value}))
         if not marker and _is_marker(seen):
             marker = value
     draft.steps.append(("click", button.text))
+    for label, form in page.same_label:
+        if form == button.form or button.form < 0:
+            draft.notes.append(f"Another field on this page is also called “{label}”. A `fill` step reaches only the "
+                               "first, so this one is not filled in.")
     if marker:
         draft.steps.append(("see", marker))
         draft.notes.append(f"`see` assumes the page shows “{marker}” afterwards. Change it to what the requirement says the user sees.")
@@ -433,7 +500,10 @@ def draft_one(req, pages: List[PageSurvey], model: Optional[app_audit.AppModel],
         draft.notes.append(f"Pressing “{button.text}” may delete, send or pay. Run it in a test environment only.")
 
     routes = (model.routes if model else [])
-    writes = [r for r in routes if r.method in app_audit.MUTATING][:MAX_ROUTES_LISTED]
+    writes = [r for r in routes if r.method in app_audit.MUTATING]
+    if len(writes) > MAX_ROUTES_LISTED:
+        draft.discarded.append(f"{len(writes) - MAX_ROUTES_LISTED} route(s) that change data were not shown to the model")
+    writes = writes[:MAX_ROUTES_LISTED]
     if writes:
         names = [f"{r.method} {r.path}" for r in writes]
         listing = _numbered([f"{name}  (function {_quote(writes[i].handler) or 'unknown'})" for i, name in enumerate(names)])

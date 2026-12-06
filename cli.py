@@ -1379,6 +1379,10 @@ def cmd_draft_journeys(args):
     if not requirements:
         print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
         sys.exit(2)
+    if Path(args.output).exists() and not args.force:
+        print(f"❌ {args.output} already exists and may hold journeys someone has read and confirmed.\n"
+              "   Choose another file with -o, or pass --force to replace it.")
+        sys.exit(2)
     headers = {}
     for item in args.header or []:
         name, sep, value = item.partition(":")
@@ -1388,13 +1392,23 @@ def cmd_draft_journeys(args):
         headers[name.strip()] = value.strip()
     print(f"Opening {args.url} in a browser to list its pages, fields and buttons. Nothing is typed or clicked.",
           flush=True)
+    left = {}
     try:
-        pages = journey_drafts.survey(args.url, extra_paths=args.page, max_pages=args.max_pages, headers=headers)
+        pages = journey_drafts.survey(args.url, extra_paths=args.page, max_pages=args.max_pages, headers=headers,
+                                      report=left)
     except browser_audit.BrowserUnavailable as exc:
         print(f"❌ {exc}")
         sys.exit(2)
     with_buttons = [p for p in pages if p.buttons]
     print(f"  {len(pages)} page(s) opened, {len(with_buttons)} with something to press.")
+    if left.get("not_opened"):
+        print(f"  {left['not_opened']} more page(s) were not opened: the limit is {args.max_pages}. "
+              "Raise it with --max-pages, or name a page with --page.")
+    if left.get("links_skipped"):
+        print(f"  {left['links_skipped']} link(s) that look like signing out or deleting, or carry a token, were not followed.")
+    if not pages:
+        print(f"❌ {args.url} could not be opened: it did not answer, or did not answer with a page.")
+        sys.exit(2)
     if not with_buttons:
         print("❌ No page with a button was found, so there is nothing to draft a journey from.\n"
               "   If the pages need sign-in, pass --header 'Cookie: ...'. For a page no link leads to, pass --page /path.")
@@ -2021,6 +2035,7 @@ Examples:
                               help='A header sent with every request, e.g. to sign in; may be repeated')
     draft_parser.add_argument('--output', '-o', default='journey-drafts.yaml',
                               help='Where to write the drafts (default: journey-drafts.yaml)')
+    draft_parser.add_argument('--force', action='store_true', help='Replace the drafts file if it already exists')
 
     # Model-proposed links between requirements and code
     link_parser = subparsers.add_parser(

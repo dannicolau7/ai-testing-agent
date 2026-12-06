@@ -1354,6 +1354,84 @@ def cmd_link(args):
     print("Nothing is used until you confirm it: open the file and set `confirmed: true` on the right ones.")
 
 
+def cmd_draft_journeys(args):
+    """Ask a model to draft a journey for each requirement, for a person to confirm."""
+    import app_audit
+    import browser_audit
+    import journey_drafts
+    import model_backend
+    import traceability
+
+    backend = model_backend.resolve(args.api_key)
+    if backend is None:
+        print("❌ No model is configured. Set ATA_MODEL_URL for a local model (free), for example\n"
+              "   ATA_MODEL_URL=http://localhost:11434/v1 ATA_MODEL_NAME=llama3.2\n"
+              "   or set ANTHROPIC_API_KEY. Journeys can always be written by hand: see docs/automation.md.")
+        sys.exit(2)
+    if not Path(args.path).is_dir():
+        print(f"❌ Not a directory: {args.path}")
+        sys.exit(2)
+    try:
+        requirements = traceability.extract_requirements(Path(args.requirements).read_text(encoding='utf-8'))
+    except OSError as exc:
+        print(f"❌ Cannot read requirements file: {exc}")
+        sys.exit(2)
+    if not requirements:
+        print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
+        sys.exit(2)
+    if Path(args.output).exists() and not args.force:
+        print(f"❌ {args.output} already exists and may hold journeys someone has read and confirmed.\n"
+              "   Choose another file with -o, or pass --force to replace it.")
+        sys.exit(2)
+    headers = {}
+    for item in args.header or []:
+        name, sep, value = item.partition(":")
+        if not sep or not name.strip():
+            print(f"❌ --header must look like 'Name: value', got: {item[:40]}")
+            sys.exit(2)
+        headers[name.strip()] = value.strip()
+    print(f"Opening {args.url} in a browser to list its pages, fields and buttons. Nothing is typed or clicked.",
+          flush=True)
+    left = {}
+    try:
+        pages = journey_drafts.survey(args.url, extra_paths=args.page, max_pages=args.max_pages, headers=headers,
+                                      report=left)
+    except browser_audit.BrowserUnavailable as exc:
+        print(f"❌ {exc}")
+        sys.exit(2)
+    with_buttons = [p for p in pages if p.buttons]
+    print(f"  {len(pages)} page(s) opened, {len(with_buttons)} with something to press.")
+    if left.get("not_opened"):
+        print(f"  {left['not_opened']} more page(s) were not opened: the limit is {args.max_pages}. "
+              "Raise it with --max-pages, or name a page with --page.")
+    if left.get("links_skipped"):
+        print(f"  {left['links_skipped']} link(s) that look like signing out or deleting, or carry a token, were not followed.")
+    if not pages:
+        print(f"❌ {args.url} could not be opened: it did not answer, or did not answer with a page.")
+        sys.exit(2)
+    if not with_buttons:
+        print("❌ No page with a button was found, so there is nothing to draft a journey from.\n"
+              "   If the pages need sign-in, pass --header 'Cookie: ...'. For a page no link leads to, pass --page /path.")
+        sys.exit(2)
+    model = app_audit.build_model(args.path)
+    print(f"Asking {backend.describe()} about {len(requirements)} requirement(s). It is sent each requirement with "
+          "page addresses and headings, field and button labels, and route names; no source code and no page text.")
+    try:
+        drafts = journey_drafts.propose(
+            requirements, pages, model, backend,
+            progress=lambda i, n, req_id: print(f"  {i}/{n} {req_id}", flush=True))
+    except model_backend.ModelError as exc:
+        print(f"❌ {exc}")
+        sys.exit(2)
+    Path(args.output).write_text(journey_drafts.dump(drafts, backend.describe(), args.url), encoding='utf-8')
+    done = [d for d in drafts if d.drafted]
+    print(f"Drafted {len(done)} of {len(drafts)} journey(s) → {args.output}")
+    for d in drafts:
+        if not d.drafted:
+            print(f"  {d.id}: no draft, {d.why_not}")
+    print("Nothing is run until you confirm it: read each journey and its notes, then set `confirmed: true`.")
+
+
 def cmd_permissions(args):
     """The table of who may do what: start one from the code, or write a test for every cell."""
     import app_audit
@@ -1942,6 +2020,23 @@ Examples:
                                 help='A header sent with every request, e.g. to sign in; may be repeated')
     journey_parser.add_argument('--output', '-o', help='Write the Markdown report to this file')
 
+    # Model-drafted journeys, for a person to confirm
+    draft_parser = subparsers.add_parser(
+        'draft-journeys',
+        help='Ask a model (local or API) to draft a journey for each requirement, for a person to confirm'
+    )
+    draft_parser.add_argument('path', help='Root directory of the application source (for its routes)')
+    draft_parser.add_argument('--requirements', '-r', required=True, help='Requirements file')
+    draft_parser.add_argument('--url', required=True, help='Where the application runs (a TEST environment)')
+    draft_parser.add_argument('--page', action='append', metavar='/path',
+                              help='A page to look at that no link leads to; may be repeated')
+    draft_parser.add_argument('--max-pages', type=int, default=25, help='How many pages to open at most (default: 25)')
+    draft_parser.add_argument('--header', action='append', metavar="'Name: value'",
+                              help='A header sent with every request, e.g. to sign in; may be repeated')
+    draft_parser.add_argument('--output', '-o', default='journey-drafts.yaml',
+                              help='Where to write the drafts (default: journey-drafts.yaml)')
+    draft_parser.add_argument('--force', action='store_true', help='Replace the drafts file if it already exists')
+
     # Model-proposed links between requirements and code
     link_parser = subparsers.add_parser(
         'link',
@@ -2030,6 +2125,8 @@ Examples:
         cmd_link(args)
     elif args.command == 'journey':
         cmd_journey(args)
+    elif args.command == 'draft-journeys':
+        cmd_draft_journeys(args)
     elif args.command == 'browse':
         cmd_browse(args)
     elif args.command == 'full-report':

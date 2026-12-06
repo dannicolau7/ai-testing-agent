@@ -375,8 +375,33 @@ journeys:
     backend_must_show: {get: /api/notes, contains: Buy milk}
 ```
 
-A person writes the journeys. They do exactly what their steps say, including saving and
-deleting, so run them against a test environment only.
+A person writes the journeys, or confirms drafted ones. They do exactly what their steps say,
+including saving and deleting, so run them against a test environment only.
+
+**Drafting journeys from requirements.** Writing a journey for every requirement is the slow
+part, so a model can draft them:
+
+```bash
+python cli.py draft-journeys path/to/app -r requirements.md --url http://localhost:3000
+```
+
+A browser lists each page's fields and buttons without typing or clicking. For each
+requirement the model answers a few multiple-choice questions (which page, which button,
+which fields, which request, which request shows the result), and the answers become a
+journey marked `confirmed: false` in `journey-drafts.yaml`.
+
+- The model answers with numbers from a list only, so it cannot name a page, field, button
+  or route that does not exist. Any other answer is thrown away and recorded in the file.
+- The model writes no test content. What is typed into each field is chosen by fixed rules,
+  and the text the journey then looks for is that typed value.
+- A draft is never run. `journey`, `agent` and `automate` leave out every entry marked
+  `confirmed: false` and say so. Read each draft and its `notes`, fix it, then set
+  `confirmed: true`.
+- The model is sent the requirement, page addresses and headings, field and button labels,
+  and route names. No source code and no page text.
+
+It needs a model (see below). So far it has been tried with scripted answers only, not with a
+real model; how often a real model picks the right page and button is not yet known.
 
 ### Which model, and what it costs
 

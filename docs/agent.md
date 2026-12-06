@@ -217,7 +217,8 @@ browser and journey steps have run only on the demo site.
   a finding and judged it acceptable.
 - It does not yet use request bodies to settle findings about missing columns or request
   shapes.
-- It does not write journeys from requirements. A person writes them.
+- It does not write journeys itself. `python cli.py draft-journeys` drafts them from requirements,
+  and it runs only the ones a person has confirmed.
 - It signs in with one request only (`--sign-in`). A CSRF token, a second factor or a
   sign-in on another site needs you to sign in and pass the cookie or token yourself.
 - It does not handle forms protected by a CSRF token. A POST without one is refused for that

@@ -469,8 +469,11 @@ def propose(requirements: list, pages: List[PageSurvey], model: Optional[app_aud
 # ── The drafts file ───────────────────────────────────────────────────────────
 
 
-def dump(drafts: List[Draft], proposed_by: str, base_url: str = "") -> str:
-    """The drafts as a journeys file. Every entry is `confirmed: false`."""
+def dump(drafts: List[Draft], proposed_by: str, base_url: str = "", extra: Optional[dict] = None) -> str:
+    """The drafts as a journeys file. Every entry is `confirmed: false`.
+
+    `extra` is written at the top of the file, before the journeys (ticket_intake.py names the ticket there).
+    """
     import yaml
 
     header = (
@@ -497,7 +500,7 @@ def dump(drafts: List[Draft], proposed_by: str, base_url: str = "") -> str:
         if draft.discarded:
             entry["discarded"] = draft.discarded
         entries.append(entry)
-    data: dict = {"proposed_by": proposed_by, "journeys": entries}
+    data: dict = {"proposed_by": proposed_by, **(extra or {}), "journeys": entries}
     left = [{"id": d.id, "requirement": d.name, "why": d.why_not, **({"discarded": d.discarded} if d.discarded else {})}
             for d in drafts if not d.drafted]
     if left:

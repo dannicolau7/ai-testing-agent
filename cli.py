@@ -1418,6 +1418,123 @@ def cmd_draft_journeys(args):
     print("Nothing is run until you confirm it: read each journey and its notes, then set `confirmed: true`.")
 
 
+def _headers_from(args):
+    headers = {}
+    for item in args.header or []:
+        name, sep, value = item.partition(":")
+        if not sep or not name.strip():
+            print(f"❌ --header must look like 'Name: value', got: {item[:40]}")
+            sys.exit(2)
+        headers[name.strip()] = value.strip()
+    return headers
+
+
+def cmd_ticket(args):
+    """Turn a pasted bug report or feature request into requirements and draft journeys."""
+    import app_audit
+    import browser_audit
+    import journey_drafts
+    import model_backend
+    import ticket_intake
+
+    try:
+        text = sys.stdin.read() if args.ticket == '-' else Path(args.ticket).read_text(encoding='utf-8', errors='replace')
+    except OSError as exc:
+        print(f"❌ Cannot read the ticket: {exc}")
+        sys.exit(2)
+    if args.app and not Path(args.app).is_dir():
+        print(f"❌ Not a directory: {args.app}")
+        sys.exit(2)
+    headers = _headers_from(args)
+    out = Path(args.output)
+    backend = None if args.no_model else model_backend.resolve(args.api_key)
+    if backend is not None:
+        print(f"Using {backend.describe()}. It is sent the ticket's text, with likely secrets removed. "
+              "Pass --no-model to send nothing.", flush=True)
+    try:
+        intake = ticket_intake.read(text, backend, given_id=args.id or "", kind=args.kind or "")
+    except ticket_intake.IntakeError as exc:
+        print(f"❌ {exc}")
+        sys.exit(2)
+    except model_backend.ModelError as exc:
+        print(f"❌ {exc}")
+        sys.exit(2)
+
+    files = {"requirements": str(out / f"{intake.id}-requirements.md"), "summary": str(out / f"{intake.id}-intake.md")}
+    journeys_path = out / f"{intake.id}-journeys.yaml"
+    drafts, why_no_drafts = None, ""
+    if not args.url:
+        why_no_drafts = "None drafted: no `--url` was given, so the application's pages were not looked at."
+    elif backend is None:
+        why_no_drafts = "None drafted: drafting a journey needs a model, and none is configured (or --no-model was given)."
+    elif journeys_path.exists() and not args.force:
+        why_no_drafts = (f"None drafted: `{journeys_path}` already exists and may hold journeys someone confirmed. "
+                         "It was left as it is. Pass --force to replace it.")
+    else:
+        print(f"Opening {args.url} in a browser to list its pages, fields and buttons. Nothing is typed or clicked.",
+              flush=True)
+        try:
+            pages = journey_drafts.survey(args.url, extra_paths=(args.page or []) + ticket_intake.pages_named(intake),
+                                          max_pages=args.max_pages, headers=headers)
+        except browser_audit.BrowserUnavailable as exc:
+            print(f"❌ {exc}")
+            sys.exit(2)
+        print(f"  {len(pages)} page(s) opened, {len([p for p in pages if p.buttons])} with something to press.")
+        model = app_audit.build_model(args.app) if args.app else None
+        try:
+            drafts = ticket_intake.draft(intake, pages, model, backend,
+                                         progress=lambda i, n, req_id: print(f"  {i}/{n} {req_id}", flush=True))
+        except model_backend.ModelError as exc:
+            print(f"❌ {exc}")
+            sys.exit(2)
+        if not any(d.drafted for d in drafts):
+            why_no_drafts = "None could be drafted: " + "; ".join(f"{d.id}: {d.why_not}" for d in drafts)
+            drafts = None
+
+    out.mkdir(parents=True, exist_ok=True)
+    Path(files["requirements"]).write_text(ticket_intake.requirements_file(intake), encoding='utf-8')
+    if drafts is not None:
+        journeys_path.write_text(ticket_intake.journeys_file(intake, drafts, backend.describe(), args.url), encoding='utf-8')
+        files["journeys"] = str(journeys_path)
+    elif journeys_path.exists():
+        files["journeys"] = str(journeys_path)
+    report = ticket_intake.summary(intake, drafts, files, why_no_drafts)
+    Path(files["summary"]).write_text(report, encoding='utf-8')
+    print()
+    print(report)
+    print(f"Written: {', '.join(sorted(v for k, v in files.items() if k != 'journeys' or drafts is not None))}")
+
+
+def cmd_ticket_verify(args):
+    """Run a ticket's confirmed journeys and say whether the bug is there, or the feature is met."""
+    import browser_audit
+    import journeys
+    import ticket_intake
+
+    try:
+        text = Path(args.file).read_text(encoding='utf-8')
+    except OSError as exc:
+        print(f"❌ Cannot read journeys file: {exc}")
+        sys.exit(2)
+    loaded, problems = journeys.load(text)
+    headers = _headers_from(args)
+    results = []
+    if loaded:
+        try:
+            results = journeys.run(loaded, args.url, headers)
+        except browser_audit.BrowserUnavailable as exc:
+            print(f"❌ {exc}")
+            sys.exit(2)
+    markdown, code = ticket_intake.verdict(ticket_intake.ticket_of(text), results, problems, args.url)
+    if args.output:
+        Path(args.output).write_text(markdown, encoding='utf-8')
+        print(markdown.split("\n\n")[2])
+        print(f"Report → {args.output}")
+    else:
+        print(markdown)
+    sys.exit(code)
+
+
 def cmd_permissions(args):
     """The table of who may do what: start one from the code, or write a test for every cell."""
     import app_audit
@@ -2022,6 +2139,36 @@ Examples:
     draft_parser.add_argument('--output', '-o', default='journey-drafts.yaml',
                               help='Where to write the drafts (default: journey-drafts.yaml)')
 
+    # A pasted bug report or feature request → requirements and draft journeys
+    ticket_parser = subparsers.add_parser(
+        'ticket',
+        help='Turn a pasted bug report or feature request into requirements and draft journeys, for a person to confirm'
+    )
+    ticket_parser.add_argument('ticket', help="A text file holding the ticket, or - to read it from standard input")
+    ticket_parser.add_argument('--id', help='The ticket id, e.g. BUG-142 (default: the first id in the ticket, else TICKET-1)')
+    ticket_parser.add_argument('--kind', choices=['bug', 'feature'], help='Say what it is instead of working it out')
+    ticket_parser.add_argument('--app', help='Root directory of the application source (for its routes)')
+    ticket_parser.add_argument('--url', help='Where the application runs (a TEST environment); needed to draft journeys')
+    ticket_parser.add_argument('--page', action='append', metavar='/path',
+                               help='A page to look at that no link leads to; may be repeated')
+    ticket_parser.add_argument('--max-pages', type=int, default=25, help='How many pages to open at most (default: 25)')
+    ticket_parser.add_argument('--header', action='append', metavar="'Name: value'",
+                               help='A header sent with every request, e.g. to sign in; may be repeated')
+    ticket_parser.add_argument('--no-model', action='store_true',
+                               help="Send nothing to a model: use the ticket's own headings only (no journeys are drafted)")
+    ticket_parser.add_argument('--force', action='store_true', help='Replace an existing journeys file for this ticket')
+    ticket_parser.add_argument('--output', '-o', default='.', help='Folder to write the files into (default: here)')
+
+    verify_parser = subparsers.add_parser(
+        'ticket-verify',
+        help="Run a ticket's confirmed journeys: is the bug there, is the feature met"
+    )
+    verify_parser.add_argument('file', help='The journeys file written by `ticket`')
+    verify_parser.add_argument('--url', required=True, help='Where the application runs (a TEST environment)')
+    verify_parser.add_argument('--header', action='append', metavar="'Name: value'",
+                               help='A header sent with every request, e.g. to sign in; may be repeated')
+    verify_parser.add_argument('--output', '-o', help='Write the Markdown report to this file')
+
     # Model-proposed links between requirements and code
     link_parser = subparsers.add_parser(
         'link',
@@ -2112,6 +2259,10 @@ Examples:
         cmd_journey(args)
     elif args.command == 'draft-journeys':
         cmd_draft_journeys(args)
+    elif args.command == 'ticket':
+        cmd_ticket(args)
+    elif args.command == 'ticket-verify':
+        cmd_ticket_verify(args)
     elif args.command == 'browse':
         cmd_browse(args)
     elif args.command == 'full-report':

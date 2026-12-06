@@ -222,4 +222,5 @@ browser and journey steps have run only on the demo site.
   sign-in on another site needs you to sign in and pass the cookie or token yourself.
 - It does not handle forms protected by a CSRF token. A POST without one is refused for that
   reason, which reads as "refused" whoever sent it.
-- It does not read requirements from a ticket system.
+- It does not read requirements from a ticket system. A pasted ticket can be turned into
+  requirements and draft journeys first, with `python cli.py ticket` (docs/automation.md).

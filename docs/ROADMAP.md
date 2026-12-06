@@ -233,6 +233,14 @@ come from fixed rules, and a draft is not run until a person sets `confirmed: tr
 been tried with scripted answers only; running it with a real model on the two real
 applications, and counting how many drafts are right, is the next step.
 
+`python cli.py ticket` (`ticket_intake.py`) starts from a pasted bug report or feature request
+instead of a requirements file: the sentences that say what should happen are copied out word
+for word (by the ticket's own headings, else picked by number by a model), likely secrets are
+removed, and a journey is drafted for each. `ticket-verify` then says whether a bug is
+reproduced or a feature met, and the confirmed file stays as the regression test. Tried with
+scripted answers and the demo site only. Not built: reading from a ticket system, and tickets
+about things no page shows.
+
 ## Automated tests to keep (first version built)
 
 `python cli.py automate` (`automation.py`, `docs/automation.md`) writes a standalone suite:

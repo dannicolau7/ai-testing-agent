@@ -378,6 +378,24 @@ journeys:
 A person writes the journeys, or confirms drafted ones. They do exactly what their steps say,
 including saving and deleting, so run them against a test environment only.
 
+**From a pasted ticket.** A bug report or a feature request can be the starting point:
+
+```bash
+python cli.py ticket bug-142.txt --app path/to/app --url http://localhost:3000
+python cli.py ticket-verify BUG-142-journeys.yaml --url http://localhost:3000
+```
+
+`ticket` writes `BUG-142-requirements.md` (the sentences of the ticket that say what the
+application should do, copied word for word, each with an id), `BUG-142-journeys.yaml` (a
+draft journey for each, `confirmed: false`) and `BUG-142-intake.md` (what was taken, what was
+left out, what to do next). Where the ticket has headings such as `Expected:`, `Actual:`,
+`Steps to reproduce:` or `Acceptance criteria:`, they are followed and no model is needed for
+the requirements. Likely secrets are removed first. After a person confirms the journeys,
+`ticket-verify` says **reproduced** / **not reproduced** for a bug and **not met yet** / **met**
+for a feature, and the same file stays as the regression test. Unlike the other commands this
+one sends the ticket's own text to the model; `--no-model` sends nothing. See
+[docs/automation.md](docs/automation.md#from-a-ticket).
+
 **Drafting journeys from requirements.** Writing a journey for every requirement is the slow
 part, so a model can draft them:
 

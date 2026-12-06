@@ -1,0 +1,16 @@
+BUG-142: Renaming a note is not saved
+
+Environment: staging, Chrome
+Authorization: Bearer demo-not-a-real-token-123456
+
+Steps to reproduce:
+1. Open /notes
+2. Type a new title in "New title"
+3. Press "Rename first note"
+4. Reload the page
+
+Expected:
+The first note keeps its new title, and the page shows "Renamed".
+
+Actual:
+The page shows "Renamed", but after a reload the note has its old title again.

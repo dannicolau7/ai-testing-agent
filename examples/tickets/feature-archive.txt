@@ -1,0 +1,7 @@
+FEAT-7 Archive all notes
+
+As a user I want to archive all my notes in one go, so the list is empty when I start a new project.
+
+Acceptance criteria:
+- Pressing "Archive all" on /notes sends POST /api/notes/archive and the page shows "Archived".
+- Only a signed-in user may archive notes (POST /api/notes/archive).

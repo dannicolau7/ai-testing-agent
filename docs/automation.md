@@ -88,6 +88,81 @@ Limits:
 - Tried with scripted answers only. It has not been run with a real model, so how often a
   model picks the right page and button is not yet measured.
 
+## From a ticket
+
+Paste a bug report or a feature request into a text file (or pipe it in with `-`):
+
+```bash
+python cli.py ticket bug-142.txt --app path/to/app --url http://localhost:3000 -o tickets/
+python cli.py ticket - --no-model < feature.txt          # headings only, nothing sent to a model
+```
+
+There is an example of each in `examples/tickets/`.
+
+What happens:
+
+1. **Likely secrets are removed.** Passwords, tokens, keys, cookies and `Authorization`
+   headers are replaced by `[removed]` before the text is sent anywhere or written to a file,
+   and the summary says how many. This is a net and not a guarantee: read a ticket before
+   pasting it, and treat a secret that was in a ticket as leaked.
+2. **The ticket is split into numbered statements**, one per line or sentence. Headings such
+   as `Expected:`, `Actual:`, `Steps to reproduce:` and `Acceptance criteria:` say which part
+   a statement belongs to. Text inside a code block is never a requirement.
+3. **What the application should do is picked out.** Under an `Expected` or `Acceptance
+   criteria` heading, by that heading, with no model. Without one, a model is asked which
+   numbered statements say what should happen, and answers with numbers. Either way each
+   requirement line is a statement copied from the ticket word for word, with an id such as
+   `BUG-142.1`. The file works with `audit --requirements`, so a ticket that names a route
+   (`POST /api/notes/archive`) is checked against the code as well.
+4. **With `--url` and a model, a journey is drafted for each requirement**, as in "Drafting
+   journeys" above, with three things taken from the ticket:
+   - pages the ticket names (`/notes`) are opened even if no link leads to them. Only plain paths
+     on the site and under the address given are opened, and none that looks like signing out
+     or deleting; pass such a page yourself with `--page` if it is wanted;
+   - where the ticket quotes a text (`"Renamed"`), the model may pick it, by number, as what
+     the page should show, and it replaces the `see` step;
+   - where the ticket talks about reloading, the page is opened again and must still show
+     what was typed. That is a fixed rule, and it catches a page that says "saved" when
+     nothing was stored.
+   The ticket's own steps are written into each draft's `notes`, to compare.
+5. **Nothing runs** until a person has read the journeys file and set `confirmed: true`.
+   Running `ticket` again does not replace an existing journeys file unless `--force` is given.
+
+Then:
+
+```bash
+python cli.py ticket-verify tickets/BUG-142-journeys.yaml --url http://localhost:3000
+```
+
+| It says | When | Exit code |
+|---|---|---|
+| **reproduced** (bug) / **not met yet** (feature) | A journey carried out its steps and a check failed: the page did not show the text, the request was not sent, or the backend disagrees | 1 |
+| **not settled** | A journey stopped before a check (a field or button it names is not there, or the backend could not be asked), or part of the file is not confirmed. The journey may be wrong, or that may be the defect: it says where each stopped | 1 |
+| **not reproduced** (bug) / **met** (feature) | Every journey ran and passed | 0 |
+| **nothing was run** | No journey is confirmed | 1 |
+
+So the order for a bug is: run it before the fix and expect **reproduced**; fix; run the same
+file and expect **not reproduced**; keep the file in the suite. A bug whose journey passes
+before any fix is not captured by that journey, and the report says so.
+
+Limits:
+
+- A ticket about something no page shows (a nightly job, an email, a slow query) gets
+  requirements and no journey.
+- "Bug or feature" is read from the headings, else asked of the model, else `--kind`.
+- At most 12 requirements and 80 statements per ticket; the summary says what was left out.
+- It reads a pasted ticket. It does not connect to a ticket system.
+- Headings are recognised in English only (Markdown, bold, Jira `h3.` and GitHub issue forms).
+  A ticket in another language, or with other headings, needs a model to pick the statements.
+- Removing secrets can blank part of an ordinary sentence (`token: expired` becomes
+  `token: [removed]`). The summary says how many were removed; put the words back by hand.
+- A ticket's id is one that leads one of its first five lines. Without one it is numbered
+  `TKT-1`, `TKT-2`, … in the output folder; pass `--id` to name it.
+- `ticket` does not replace a requirements file that was edited, or that came from another
+  ticket with the same id, without `--force`.
+- The same limits as drafted journeys apply: one page and one button per journey, and it has
+  been tried with scripted answers and the demo site only, not with a real model.
+
 ## The suite is data plus fixed code
 
 `operations.json`, `pages.json` and `journeys.json` say what to check. The `.py` files read
